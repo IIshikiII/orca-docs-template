@@ -45,6 +45,7 @@ class Catalog:
     def __init__(self):
         self.files = sorted(names("ls-files", "--cached", "--others", "--exclude-standard", "-z"))
         self.docs = sorted({p for p in self.files if markdown(p) and os.path.lexists(p)} | {INDEX})
+        self.document_paths = set(self.docs)
         self.overview = ""
         if regular(OVERVIEW):
             with open(OVERVIEW, "rb") as file:
@@ -70,7 +71,7 @@ class Catalog:
             return None
         exists = regular(path)
         result = {"path": path, "exists": exists}
-        if exists and markdown(path):
+        if exists and path in self.document_paths:
             if path == INDEX:
                 result["summary"] = f"Сгенерированный реестр, {len(self.docs)} записей."
             else:
