@@ -1,3 +1,4 @@
+from collections import defaultdict
 from functools import lru_cache
 import os
 from pathlib import Path, PurePosixPath
@@ -42,6 +43,10 @@ class Catalog:
     def __init__(self):
         self.files = sorted(names("ls-files", "--cached", "--others", "--exclude-standard", "-z"))
         self.docs = sorted({p for p in self.files if markdown(p) and os.path.lexists(p)} | {INDEX})
+        self.overview = ""
+        if regular(OVERVIEW):
+            with open(OVERVIEW, "rb") as file:
+                self.overview = file.read(2400).decode("utf-8", "replace")
         self.config = yaml.safe_load(contents("docs-map.yaml"))
         self.documents = self.config.get("documents") or {}
         stale = self.documents.keys() - set(self.docs)
@@ -82,10 +87,21 @@ class Catalog:
         return self.module(doc) == self.module(source)
 
     def select(self, changed, all_docs):
+        by_module = defaultdict(list)
         code = sorted(p for p in changed if not markdown(p))
-        return {doc: [p for p in code if self.related(doc, p)]
-                for doc in self.docs if doc != INDEX and
-                (all_docs or doc in changed or any(self.related(doc, p) for p in code))}
+        for source in code:
+            by_module[self.module(source)].append(source)
+        selected = {}
+        for doc in self.docs:
+            if doc == INDEX:
+                continue
+            module = self.module(doc)
+            local = [] if doc.startswith("docs/") and module == "." else by_module[module]
+            rules = self.documents.get(doc, {}).get("also_check_when", [])
+            external = [p for p in code if matches(p, rules)] if rules else []
+            if all_docs or doc in changed or local or external:
+                selected[doc] = sorted(set(local).union(external))
+        return selected
 
     def index(self):
         lines = ["# Реестр документации", "", "Собирается командой `docs index`.", ""]

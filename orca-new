@@ -33,8 +33,7 @@ try:
         subprocess.run(["git", "add", "-f", "--", "."], cwd=tmp, check=True)
         subprocess.run(["git", "commit", "-qm", "Initialize project with documentation harness"], cwd=tmp, check=True)
         dest.mkdir()
-        for entry in Path(tmp).iterdir():
-            entry.rename(dest / entry.name)
+        Path(tmp).rename(dest)
     register = [orca, "repo", "add", "--environment", "local", "--path", str(dest)]
     result = subprocess.run(register, capture_output=True, text=True)
     if result.returncode:

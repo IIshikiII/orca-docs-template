@@ -30,7 +30,7 @@ def context(catalog, doc, related, ancestor, task):
     rules = meta.get("also_check_when", [])
     sources = []
     for p in catalog.files:
-        if not source_file(p) or not regular(p):
+        if not source_file(p):
             continue
         linked = matches(p, rules)
         mentioned = p in current
@@ -43,9 +43,12 @@ def context(catalog, doc, related, ancestor, task):
         sources.append((priority, p))
     evidence = {}
     remaining = SOURCE_BUDGET
-    for _, p in sorted(sources):
+    ordered = sorted(sources)
+    for _, p in ordered:
         if remaining <= 0:
             break
+        if not regular(p):
+            continue
         with open(p, "rb") as file:
             data = file.read(min(7000, remaining) + 1)
         limit = min(7000, remaining)
@@ -65,12 +68,10 @@ def context(catalog, doc, related, ancestor, task):
                 if len(data) > budget:
                     diffs[p] += "\n[… фрагмент diff …]"
                 budget -= min(len(data), budget)
-    overview = ""
-    if doc != OVERVIEW and regular(OVERVIEW):
-        overview = contents(OVERVIEW)[:2400].decode("utf-8", "replace")
+    overview = "" if doc == OVERVIEW else catalog.overview
     return dict(path=doc, purpose=meta.get("purpose", ""), task=task, overview=overview,
                 document=current, changed_paths=related[:100], diff=diffs, sources=evidence,
-                further_sources=[p for _, p in sorted(sources) if p not in evidence][:40])
+                further_sources=[p for _, p in ordered if p not in evidence][:40])
 
 
 def schema(fields):
