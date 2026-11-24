@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import tempfile
@@ -10,6 +11,7 @@ from catalog import INDEX, OVERVIEW, contents, git, markdown, matches, regular
 SOURCE_TYPES = set("py rs go js ts tsx jsx kt java cc cpp c h hpp rb php swift cs sh sql proto graphql toml yaml yml json vue svelte ex exs dart scala lua css html".split())
 SOURCE_BUDGET = 30000
 DOCUMENT_LIMIT = 140000
+FRONTMATTER = re.compile(r"\A---\n.*?\n---\n", re.S)
 
 
 def source_file(path):
@@ -122,6 +124,18 @@ def ask(reviewer, instructions, packet, output_schema):
         return result
 
 
+def defects(catalog, doc, old, new):
+    """Reject a revision that silently breaks the page's structure before it reaches the worktree."""
+    header = FRONTMATTER.match(old)
+    if header and not new.startswith(header.group()):
+        return "Правка потеряла frontmatter страницы"
+    broken = {info["path"] for info in catalog.links(doc, old) if not info["exists"]}
+    added = sorted({info["path"] for info in catalog.links(doc, new) if not info["exists"]} - broken)
+    if added:
+        return "Правка ссылается на отсутствующие файлы: " + ", ".join(added)
+    return ""
+
+
 def replace(path, expected, data):
     file = Path(path)
     if file.is_symlink() or file.resolve() != Path.cwd() / file:
@@ -159,6 +173,9 @@ def review(catalog, doc, related, ancestor, task):
             raise ValueError("Codex не вернул исправленный документ")
         if context(catalog, doc, related, ancestor, task) != packet:
             raise ValueError("Контекст изменился во время проверки")
+        defect = defects(catalog, doc, packet["document"], new)
+        if defect:
+            return "unknown", defect
         replace(doc, packet["document"].encode(), (new.rstrip("\n") + "\n").encode())
         return "fixed", edit["reason"]
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:

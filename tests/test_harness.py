@@ -24,7 +24,12 @@ p = json.loads(sys.stdin.read().splitlines()[-1])
 with open(os.environ['CALLS'], 'a') as calls:
     calls.write(p['path'] + '\\n')
 if p.get('audit'):
-    answer = dict(status='fixed', document='# Fixed\\n', reason='Matched the source')
+    if 'LinkToMissing' in p['document']:
+        answer = dict(status='fixed', document='# Fixed\\n\\n[gone](missing.md)\\n', reason='Matched the source')
+    elif 'DropHeader' in p['document']:
+        answer = dict(status='fixed', document='# Fixed\\n', reason='Matched the source')
+    else:
+        answer = dict(status='fixed', document='# Fixed\\n', reason='Matched the source')
 elif 'STALE' in p['document']:
     answer = dict(status='outdated', reason='Wrong topic')
 else:
@@ -88,6 +93,22 @@ pathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_text(json.dumps(answer))
         self.assertIn("data%20%5Bv1%5D.MDX) — critical", index)
         self.assertNotIn("ignored", index)
         self.assertNotIn("DOCS_INDEX.md", self.cmd("bin/docs", "review", "--plan").stdout)
+
+    def test_fix_that_links_to_a_missing_file_is_not_written(self):
+        text = "# Auth\n\nSTALE LinkToMissing\n"
+        self.write("services/auth/README.md", text)
+        result = self.cmd("bin/docs", "review", success=False)
+        self.assertIn("Не проверен", result.stdout)
+        self.assertIn("missing.md", result.stdout)
+        self.assertEqual((self.root / "services/auth/README.md").read_text(), text)
+
+    def test_fix_that_drops_frontmatter_is_not_written(self):
+        text = "---\nname: billing\ndescription: Billing guide\n---\n\nSTALE DropHeader\n"
+        self.write("services/pay/README.md", text)
+        self.write("services/pay/token.py", "LIMIT = 1\n")
+        result = self.cmd("bin/docs", "review", success=False)
+        self.assertIn("frontmatter", result.stdout)
+        self.assertEqual((self.root / "services/pay/README.md").read_text(), text)
 
     def test_symlink_and_stale_map(self):
         (self.root / "link.md").symlink_to("services/auth/src/token.py")
