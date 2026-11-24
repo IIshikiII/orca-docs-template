@@ -14,7 +14,11 @@ STAMP = ".orca-harness-version"
 INDEX = "DOCS_INDEX.md"
 SEED_ONLY = {INDEX, "docs/architecture/overview.md"}
 MODEL = "gpt-6.2-astra"
+RELEASES = "refs/orca/releases"
+HOOKS = ("pre-rebase", "pre-commit")
+MARKER = b"orca-harness-protection"
 GIT = ["git", "-c", "core.hooksPath=/dev/null", "--literal-pathspecs"]
+REPORT = {"path": None, "rows": []}
 
 
 def git(repo, *args, check=True):
@@ -26,6 +30,71 @@ def git(repo, *args, check=True):
 
 def value(repo, *args):
     return git(repo, *args).stdout.decode().strip()
+
+
+def releases(source):
+    # Ref name is the released template tree, value is a commit that carries it.
+    mapping = {}
+    for line in value(source, "for-each-ref", "--format=%(refname:strip=3) %(objectname)", RELEASES).splitlines():
+        tree, _, commit = line.partition(" ")
+        if tree and commit:
+            mapping[tree] = commit
+    return mapping
+
+
+def record_release(source, versions):
+    # The ref keeps a version resolvable even after its branch history is rewritten.
+    for tree, commit in versions.items():
+        git(source, "update-ref", f"{RELEASES}/{tree}", commit)
+
+
+def install_hooks(source):
+    """Copy the history guards into the hooks directory shared by every worktree."""
+    origin = source / "hooks"
+    names = [name for name in HOOKS if (origin / name).is_file()]
+    if not names:
+        return None
+    hooks = Path(value(source, "rev-parse", "--path-format=absolute", "--git-common-dir")) / "hooks"
+    hooks.mkdir(exist_ok=True)
+    installed, occupied = [], []
+    for name in names:
+        data = (origin / name).read_bytes()
+        target = hooks / name
+        if target.is_file():
+            existing = target.read_bytes()
+            if existing == data and os.access(target, os.X_OK):
+                continue
+            if MARKER not in existing:
+                occupied.append(name)
+                continue
+        target.write_bytes(data)
+        target.chmod(0o755)
+        installed.append(name)
+    if occupied:
+        return f"Защита выпущенных версий не установлена, заняты чужие хуки: {', '.join(occupied)}"
+    return f"Защита выпущенных версий установлена: {', '.join(installed)}" if installed else None
+
+
+def write_report(path, state, message, rows):
+    if not path:
+        return
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temp = target.with_name(target.name + ".tmp")
+    temp.write_text(json.dumps({"state": state, "message": message, "projects": rows}, ensure_ascii=False))
+    temp.replace(target)
+
+
+def fail_report(message):
+    if not REPORT["path"]:
+        return
+    for row in REPORT["rows"]:
+        if row["status"] in {"pending", "prepared"}:
+            row["status"] = "failed"
+    try:
+        write_report(REPORT["path"], "failed", message, REPORT["rows"])
+    except OSError:
+        pass
 
 
 def tree_files(repo, tree):
@@ -59,7 +128,7 @@ def baseline(repo, head, history):
     if value(repo, "ls-tree", head, "--", STAMP):
         old = value(repo, "show", f"{head}:{STAMP}")
         if old not in history:
-            raise ValueError("Версия харнеса не входит в историю этой ветки шаблона")
+            raise ValueError("Версия харнеса не входит в историю шаблона: история переписана или отметка изменена вручную")
         return old
     # Projects created before version tracking had a first commit identical to template/.
     for tree in value(repo, "log", "--first-parent", "--format=%T", head).splitlines():
@@ -69,11 +138,12 @@ def baseline(repo, head, history):
 
 
 def template_history(source, rev):
-    history = set()
+    # Released versions stay known after a rewrite, so the stamps of installed projects keep resolving.
+    history = releases(source)
     for commit in value(source, "log", "--format=%H", rev, "--", "template").splitlines():
         tree = value(source, "ls-tree", commit, "--", "template")
         if tree:
-            history.add(tree.split()[2])
+            history.setdefault(tree.split()[2], commit)
     return history
 
 
@@ -208,9 +278,14 @@ def validate(project):
            "--dev", "/dev", "--proc", "/proc", "--dir", "/tmp", "--bind", str(project), "/project",
            "--ro-bind", str(git_dir), "/project/.git", "--bind", str(lock), "/project/.git/docs-review.lock",
            "--chdir", "/project", "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
-           "--setenv", "HOME", "/tmp", "--", "bin/docs", "index"]
-    for options in ([], ["--check"]):
-        subprocess.run(box + options, check=True, timeout=90)
+           "--setenv", "HOME", "/tmp", "--", "bin/docs"]
+    # The registry check alone misses broken selectors, grades and config loads, which only review exercises.
+    for options in (["index"], ["index", "--check"], ["review", "--plan", "--all"]):
+        run = subprocess.run(box + options, capture_output=True, text=True, timeout=120)
+        if run.returncode:
+            lines = (run.stderr or run.stdout).strip().splitlines()
+            raise ValueError(f"Проверка харнеса не прошла: bin/docs {' '.join(options)}: "
+                             f"{lines[-1] if lines else run.returncode}")
 
 
 def prepare(source, folder, p, new):
@@ -276,8 +351,10 @@ def main():
     cli.add_argument("--inspect", action="store_true", help="list candidate checkouts as JSON without model calls")
     cli.add_argument("--source-ref", default="HEAD", help="use a specific committed version of this template")
     cli.add_argument("--expect", type=json.loads, help=argparse.SUPPRESS)
+    cli.add_argument("--report", help="write progress and results as JSON for the Orca panel")
     cli.add_argument("projects", nargs="+", help="project names in ~/Work/Orca or ~/Work, or explicit checkout paths")
     args = cli.parse_args()
+    REPORT["path"] = args.report
     rev = value(SOURCE, "rev-parse", "--verify", "--end-of-options", args.source_ref + "^{commit}")
     new = value(SOURCE, "rev-parse", rev + ":template")
     after = tree_files(SOURCE, new)
@@ -288,6 +365,7 @@ def main():
         inspect_projects(args.projects, history, new, after)
         return
     pending = []
+    rows = {}
     repos = list(dict.fromkeys(target_path(name) for name in args.projects))
     if args.expect is not None and (not isinstance(args.expect, dict) or set(args.expect) != {str(p) for p in repos}):
         raise ValueError("Выбор проектов изменился. Обнови список в панели.")
@@ -295,6 +373,8 @@ def main():
         p = plan(SOURCE, repo, history, after)
         if args.expect is not None and args.expect[str(repo)] != [p.branch, p.head]:
             raise ValueError(f"Ветка или коммит изменились: {repo}. Обнови список в панели.")
+        row = rows[str(repo)] = {"path": str(repo), "name": repo.name, "branch": p.branch,
+                                 "status": "current", "commit": "", "reason": ""}
         if p.old == new and p.stamped:
             print(f"{repo.name}: уже обновлён")
         else:
@@ -303,9 +383,16 @@ def main():
                 print("  " + path)
             if not p.changes:
                 print("  Только отметка версии. Вызов модели не нужен.")
+            row["status"] = "pending"
             pending.append(p)
+    REPORT["rows"] = list(rows.values())
     if args.plan:
         return
+    notice = install_hooks(SOURCE)
+    if notice:
+        print(notice)
+    record_release(SOURCE, {new: rev, **{p.old: history[p.old] for p in pending}})
+    write_report(args.report, "running", "", REPORT["rows"])
     for p in pending:
         clean(p)
     with TemporaryDirectory(prefix="orca-update-") as tmp:
@@ -314,6 +401,8 @@ def main():
             folder = Path(tmp) / str(i)
             folder.mkdir()
             candidate, commit = prepare(SOURCE, folder, p, new)
+            rows[str(p.repo)]["status"] = "prepared"
+            write_report(args.report, "running", "", REPORT["rows"])
             prepared.append((p, candidate, commit))
         for p, _, _ in prepared:
             clean(p)
@@ -321,11 +410,19 @@ def main():
             clean(p)
             git(p.repo, "fetch", "--no-tags", "--no-write-fetch-head", str(candidate), commit)
             git(p.repo, "merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", commit)
+            rows[str(p.repo)].update(status="updated", commit=commit)
+            write_report(args.report, "running", "", REPORT["rows"])
             print(f"{p.repo.name}: обновлён, {commit[:12]}", flush=True)
+    write_report(args.report, "done", "", REPORT["rows"])
 
 
-if __name__ == "__main__":
+def entry():
     try:
         main()
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+        fail_report(str(exc))
         sys.exit(str(exc))
+
+
+if __name__ == "__main__":
+    entry()

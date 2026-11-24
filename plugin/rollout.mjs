@@ -1,12 +1,14 @@
 import {execFile} from 'node:child_process'
-import {realpath} from 'node:fs/promises'
+import {randomUUID} from 'node:crypto'
+import {mkdir, readFile} from 'node:fs/promises'
 import {homedir} from 'node:os'
-import {basename, dirname, isAbsolute, join} from 'node:path'
+import {basename, dirname, isAbsolute, join, resolve, sep} from 'node:path'
 import {promisify} from 'node:util'
 
 const exec = promisify(execFile)
 const bin = join(homedir(), '.local/bin')
 const orcaCLI = join(bin, 'orca-ide')
+const reports = join(homedir(), '.cache', 'orca-docs', 'updates')
 
 async function run(file, args) {
   try {
@@ -58,7 +60,25 @@ export function shellArg(value) {
   return "'" + value.replaceAll("'", "'\\''") + "'"
 }
 
-export async function launch(data, load = catalog, invoke = orca) {
+// Only the report this plugin asked for may be read back.
+export async function readReport(path) {
+  if (typeof path !== 'string' || !isAbsolute(path) || !resolve(path).startsWith(reports + sep)) {
+    throw new Error('Неизвестный отчёт об обновлении')
+  }
+  try {
+    return JSON.parse(await readFile(resolve(path), 'utf8'))
+  } catch (error) {
+    if (error.code === 'ENOENT') return {state: 'starting', message: '', projects: []}
+    throw new Error('Отчёт об обновлении повреждён')
+  }
+}
+
+async function newReport() {
+  await mkdir(reports, {recursive: true})
+  return join(reports, randomUUID() + '.json')
+}
+
+export async function launch(data, load = catalog, invoke = orca, report = newReport) {
   const {root, tool, source, projects} = await load(data.sourcePath)
   if (source.head !== data.sourceHead) throw new Error('Версия шаблона изменилась. Обнови список.')
   if (!Array.isArray(data.targets) || !data.targets.length) throw new Error('Выбери проекты.')
@@ -70,12 +90,13 @@ export async function launch(data, load = catalog, invoke = orca) {
     }
     pins.set(item.path, [item.branch, item.head])
   }
+  const reportPath = await report()
   const command = [tool, '--source-ref', source.head, '--expect', JSON.stringify(Object.fromEntries(pins)),
-    '--', ...pins.keys()].map(shellArg).join(' ')
+    '--report', reportPath, '--', ...pins.keys()].map(shellArg).join(' ')
   // The terminal belongs to the main harness checkout. The pinned revision selects the release.
   await invoke(['terminal', 'create', '--worktree', 'path:' + root, '--title', 'Обновление харнеса',
     '--command', command, '--keep-open', '--focus'])
-  return {message: 'Ход обновления и результат — в терминале «Обновление харнеса».'}
+  return {message: 'Подробный ход — в терминале «Обновление харнеса».', report: reportPath}
 }
 
 export function registerRollout(orcaHost) {
@@ -84,4 +105,5 @@ export function registerRollout(orcaHost) {
     return {sources, source, projects}
   })
   orcaHost.panels.handle('rollout.start', input => launch(input))
+  orcaHost.panels.handle('rollout.report', input => readReport(input?.report))
 }

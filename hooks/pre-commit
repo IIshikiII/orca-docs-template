@@ -1,0 +1,19 @@
+#!/bin/sh
+# orca-harness-protection — installed by orca-update into .git/hooks of the harness repository.
+# Amending a commit must not drop or replace a released template version.
+command=$(tr '\0' '\n' < "/proc/$PPID/cmdline" 2>/dev/null) || exit 0
+flat=$(printf '%s' "$command" | tr '\n' ' ')
+case " $flat " in
+    *" --amend "*) ;;
+    *) exit 0 ;;
+esac
+head=$(git rev-parse -q --verify HEAD:template) || exit 0
+git show-ref -q --verify "refs/orca/releases/$head" || exit 0
+staged=$(git write-tree) || exit 0
+staged=$(git rev-parse -q --verify "$staged:template") || staged=
+[ "$staged" = "$head" ] && exit 0
+printf '%s\n' \
+    "HEAD несёт выпущенную версию харнеса $head, а amend меняет template/." \
+    "Так версия исчезнет из истории ветки, на которую опираются проекты." \
+    "Закоммить изменение обычным коммитом или повтори с --no-verify." >&2
+exit 1

@@ -1,0 +1,20 @@
+#!/bin/sh
+# orca-harness-protection — installed by orca-update into .git/hooks of the harness repository.
+# A released template version is pinned by project stamps, so rewriting it breaks every project.
+upstream=${1-}
+branch=${2:-HEAD}
+[ -n "$upstream" ] || exit 0
+releases=$(git for-each-ref --format='%(refname:strip=3)' refs/orca/releases 2>/dev/null) || exit 0
+[ -n "$releases" ] || exit 0
+for commit in $(git rev-list "$upstream..$branch" -- template 2>/dev/null); do
+    tree=$(git rev-parse -q --verify "$commit:template") || continue
+    for released in $releases; do
+        [ "$released" != "$tree" ] && continue
+        printf '%s\n' \
+            "Выпущенную версию харнеса переписывать нельзя: коммит $commit несёт $tree," \
+            "а проекты привязаны к этой версии. Влей ветку вместо rebase (git merge)" \
+            "или повтори с --no-verify, если переписывание осознанное." >&2
+        exit 1
+    done
+done
+exit 0

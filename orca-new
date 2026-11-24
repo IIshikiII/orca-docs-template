@@ -28,6 +28,7 @@ def init_project(source, dest):
         subprocess.run(["git", "commit", "-qm", "Initialize project with documentation harness"], cwd=tmp, check=True)
         dest.mkdir()
         Path(tmp).rename(dest)
+    return version
 
 
 def main():
@@ -37,7 +38,11 @@ def main():
     if not re.fullmatch(r"[\w][\w. -]{0,79}", args.name) or args.name.endswith((" ", ".")):
         parser.error("Имя должно начинаться с буквы, цифры или подчёркивания. Допустимы пробелы, точки и дефисы, длина — до 80 символов.")
     dest = Path.home() / "Work" / "Orca" / args.name
-    init_project(Path(__file__).resolve().parent, dest)
+    source = Path(__file__).resolve().parent
+    version = init_project(source, dest)
+    # Pin the handed-out version, so a later rewrite of the harness history keeps it resolvable.
+    commit = subprocess.check_output(["git", "-C", source, "rev-parse", "HEAD"], text=True).strip()
+    subprocess.run(["git", "-C", source, "update-ref", f"refs/orca/releases/{version}", commit], check=True)
     orca = shutil.which("orca-ide") or str(Path.home() / ".local/bin/orca-ide")
     register = [orca, "repo", "add", "--environment", "local", "--path", str(dest)]
     result = subprocess.run(register, capture_output=True, text=True)

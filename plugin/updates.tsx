@@ -6,10 +6,14 @@ import {
 type Source = {path: string; head: string; branch: string}
 type Project = Source & {name: string; status: 'update' | 'current' | 'blocked' | 'stamp'; files: string[]; reason: string}
 type Catalog = {source: Source; sources: Source[]; projects: Project[]}
+type Progress = {path: string; name: string; branch: string; commit: string; reason: string
+  status: 'pending' | 'prepared' | 'updated' | 'current' | 'failed'}
+type Report = {state: 'starting' | 'running' | 'done' | 'failed'; message: string; projects: Progress[]}
 declare module 'orca' {
   interface PluginRequests {
     'rollout.list': {input: {sourcePath: string}; output: Catalog}
-    'rollout.start': {input: {sourcePath: string; sourceHead: string; targets: Source[]}; output: {message: string}}
+    'rollout.start': {input: {sourcePath: string; sourceHead: string; targets: Source[]}; output: {message: string; report: string}}
+    'rollout.report': {input: {report: string}; output: Report}
   }
 }
 
@@ -20,7 +24,42 @@ const loading = atom(true)
 const launching = atom(false)
 const message = atom('')
 const failure = atom('')
+const progress = atom<Report | null>(null)
 let lastSource = ''
+let reportPath = ''
+let timer: ReturnType<typeof setTimeout> | undefined
+
+const statusLabel: Record<Progress['status'], string> = {
+  pending: 'В очереди', prepared: 'Подготовлено', updated: 'Обновлён', current: 'Уже актуален', failed: 'Ошибка'
+}
+const stateLabel: Record<Report['state'], string> = {
+  starting: 'Запускается', running: 'Выполняется', done: 'Готово', failed: 'Не удалось'
+}
+
+function stopTracking() {
+  if (timer !== undefined) clearTimeout(timer)
+  timer = undefined
+  reportPath = ''
+}
+
+async function poll() {
+  if (!reportPath) return
+  try {
+    const next = await plugin.request('rollout.report', {report: reportPath}, {timeoutMs: 15000})
+    set(progress, next)
+    if (next.state === 'done' || next.state === 'failed') {
+      const finished = next.state === 'done'
+      stopTracking()
+      if (finished) void reload(lastSource)
+      return
+    }
+  } catch (error) {
+    set(failure, String(error))
+    stopTracking()
+    return
+  }
+  timer = setTimeout(poll, 1500)
+}
 
 async function reload(sourcePath: string) {
   lastSource = sourcePath
@@ -52,6 +91,7 @@ async function launch() {
   set(launching, true)
   set(failure, '')
   set(message, '')
+  set(progress, null)
   try {
     const targets = state.projects.filter(p => read(selected).includes(p.path)).map(({path, branch, head}) => ({path, branch, head}))
     const result = await plugin.request('rollout.start', {
@@ -59,6 +99,12 @@ async function launch() {
     }, {timeoutMs: 120000})
     set(message, result.message)
     set(selected, [])
+    stopTracking()
+    if (result.report) {
+      reportPath = result.report
+      set(progress, {state: 'starting', message: '', projects: []})
+      timer = setTimeout(poll, 1200)
+    }
   } catch (error) {
     set(failure, String(error))
   } finally {
@@ -66,7 +112,10 @@ async function launch() {
   }
 }
 
-export function setup() { void reload('') }
+export function setup() {
+  void reload('')
+  if (reportPath && timer === undefined) timer = setTimeout(poll, 1200)
+}
 
 function description(p: Project) {
   if (p.status === 'blocked') return p.reason
@@ -77,6 +126,7 @@ function description(p: Project) {
 export default function Updates() {
   const state = read(catalog)
   const busy = read(loading) || read(launching)
+  const run = read(progress)
   const chosen = state?.projects.filter(p => read(selected).includes(p.path)) || []
   const filter = read(query).trim().toLocaleLowerCase()
   const filtered = state?.projects.filter(p => (p.name + ' ' + p.path).toLocaleLowerCase().includes(filter)) || []
@@ -122,5 +172,19 @@ export default function Updates() {
     </Stack> : null}
     {read(failure) ? <Callout tone="danger" title="Не удалось выполнить действие"><Text>{read(failure)}</Text></Callout> : null}
     {read(message) ? <Callout tone="success" title="Команда запущена"><Text>{read(message)}</Text></Callout> : null}
+    {run ? <Box background="card" border radius="md" padding="md" gap="sm">
+      <Row justify="between" align="center">
+        <Heading level={3}>Результат</Heading>
+        <Badge tone="neutral">{stateLabel[run.state]}</Badge>
+      </Row>
+      {run.projects.length ? run.projects.map(p => <Row key={p.path} justify="between" align="center">
+        <Stack gap="xs">
+          <Text size="sm">{p.name}</Text>
+          <Text size="xs" muted>{(p.branch ? p.branch + ' · ' : '') + p.path}</Text>
+        </Stack>
+        <Text size="xs">{statusLabel[p.status] + (p.commit ? ' · ' + p.commit.slice(0, 8) : '')}</Text>
+      </Row>) : <Text size="xs" muted>Жду первый отчёт из терминала.</Text>}
+      {run.message ? <Text size="xs">{run.message}</Text> : null}
+    </Box> : null}
   </Stack>
 }
