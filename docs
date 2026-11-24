@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+root=$(git rev-parse --show-toplevel)
+if [ ! -x "$root/bin/docs" ]; then
+    echo "В этом проекте нет bin/docs." >&2
+    exit 1
+fi
+exec "$root/bin/docs" "$@"

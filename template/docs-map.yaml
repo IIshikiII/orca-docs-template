@@ -1,0 +1,20 @@
+default_grade: normal
+reviewers:
+  normal:   {model: gpt-6-luna, effort: low}
+  high:     {model: gpt-6.2-sol, effort: medium}
+  critical: {model: gpt-6.2-astra, effort: high}
+
+module_roots: ["services/*", "packages/*", "apps/*", "modules/*", "libs/*"]
+# Последнее совпавшее правило папки задаёт грейд. Точный путь в documents имеет приоритет.
+grade_rules:
+  "docs/api/**": high
+  "docs/architecture/**": critical
+  "**/AGENTS.md": critical
+
+documents:
+  docs/architecture/overview.md:
+    purpose: "Назначение приложения, реализованные модули и их границы"
+  docs/maintenance/documentation.md:
+    grade: high
+    purpose: "Как использовать и настраивать документационный харнес"
+    also_check_when: ["tools/docs/**", "bin/docs", "docs-map.yaml"]

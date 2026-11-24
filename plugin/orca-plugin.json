@@ -1,0 +1,15 @@
+{
+  "manifestVersion": 2,
+  "id": "docs-project",
+  "name": "Проект из шаблона",
+  "version": "1.0.0",
+  "description": "Создаёт локальный Git-проект с харнесом документации и добавляет его в Orca.",
+  "engines": {"orca": ">=1.4.246"},
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "worker.mjs",
+  "contributes": {"panels": [{
+    "id": "new-project", "title": "Проект из шаблона", "icon": "blocks",
+    "entry": "panel.tsx", "ui": "components"
+  }]}
+}
