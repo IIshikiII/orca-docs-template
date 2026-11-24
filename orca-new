@@ -16,7 +16,7 @@ def init_project(source, dest):
         raise FileExistsError(f"Папка уже существует: {dest}")
     archive = subprocess.check_output(["git", "-C", source, "archive", "HEAD:template"])
     projects = dest.parent
-    projects.mkdir(exist_ok=True)
+    projects.mkdir(parents=True, exist_ok=True)
     # mkdir claims the name exclusively. Build first so another launch never sees a partial template.
     with tempfile.TemporaryDirectory(dir=projects) as tmp:
         with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
@@ -30,11 +30,11 @@ def init_project(source, dest):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("name", help="Имя новой папки в ~/Work")
+    parser.add_argument("name", help="Имя новой папки в ~/Work/Orca/")
     args = parser.parse_args()
     if not re.fullmatch(r"[\w][\w. -]{0,79}", args.name) or args.name.endswith((" ", ".")):
         parser.error("Имя должно начинаться с буквы, цифры или подчёркивания. Допустимы пробелы, точки и дефисы, длина — до 80 символов.")
-    dest = Path.home() / "Work" / args.name
+    dest = Path.home() / "Work" / "Orca" / args.name
     init_project(Path(__file__).resolve().parent, dest)
     orca = shutil.which("orca-ide") or str(Path.home() / ".local/bin/orca-ide")
     register = [orca, "repo", "add", "--environment", "local", "--path", str(dest)]

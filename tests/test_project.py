@@ -10,7 +10,7 @@ class Project(unittest.TestCase):
         source = Path(__file__).resolve().parents[1]
         init = runpy.run_path(str(source / "orca-new"))["init_project"]
         with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp) / "Example project"
+            repo = Path(tmp) / "Work" / "Orca" / "Example project"
             init(source, repo)
             with self.assertRaises(FileExistsError):
                 init(source, repo)

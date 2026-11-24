@@ -21,8 +21,9 @@ async function create() {
 
 export default function Panel() {
   return <Stack gap="md">
-    <Input label="Имя проекта в ~/Work" value={read(name)} disabled={read(busy)}
+    <Input label="Имя проекта" placeholder="my-app" value={read(name)} disabled={read(busy)}
       onChange={(value) => set(name, value)} onSubmit={create} />
+    <Text muted size="xs">Папка проекта: ~/Work/Orca/{read(name).trim() || "…"}</Text>
     <Button disabled={read(busy) || !read(name).trim()} onPress={create}>
       {read(busy) ? 'Создаю…' : 'Создать с харнесом документации'}
     </Button>
