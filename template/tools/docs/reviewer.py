@@ -6,7 +6,7 @@ import stat
 import subprocess
 import tempfile
 
-from catalog import INDEX, OVERVIEW, contents, git, markdown, matches, regular
+from catalog import INDEX, OVERVIEW, contents, git, link_exists, link_paths, markdown, matches, regular
 
 SOURCE_TYPES = set("py rs go js ts tsx jsx kt java cc cpp c h hpp rb php swift cs sh sql proto graphql toml yaml yml json vue svelte ex exs dart scala lua css html".split())
 SOURCE_BUDGET = 30000
@@ -124,23 +124,30 @@ def ask(reviewer, instructions, packet, output_schema):
         return result
 
 
-def defects(catalog, doc, old, new):
+def defects(doc, old, new):
     """Reject a revision that silently breaks the page's structure before it reaches the worktree."""
     header = FRONTMATTER.match(old)
     if header and not new.startswith(header.group()):
         return "Правка потеряла frontmatter страницы"
-    broken = {info["path"] for info in catalog.links(doc, old) if not info["exists"]}
-    added = sorted({info["path"] for info in catalog.links(doc, new) if not info["exists"]} - broken)
+    introduced = set(link_paths(doc, new)).difference(link_paths(doc, old))
+    added = sorted(path for path in introduced if not link_exists(path))
     if added:
         return "Правка ссылается на отсутствующие файлы: " + ", ".join(added)
     return ""
 
 
-def replace(path, expected, data):
+def checked_mode(path, expected):
     file = Path(path)
     if file.is_symlink() or file.resolve() != Path.cwd() / file:
         raise ValueError(f"Небезопасный путь: {path}")
-    mode = stat.S_IMODE(file.stat().st_mode) if file.exists() else 0o644
+    if (contents(path) if file.exists() else None) != expected:
+        raise ValueError(f"Файл изменился во время проверки: {path}")
+    return stat.S_IMODE(file.stat().st_mode) if expected is not None else 0o644
+
+
+def replace(path, expected, data):
+    file = Path(path)
+    mode = checked_mode(path, expected)
     with tempfile.NamedTemporaryFile(dir=file.parent, delete=False) as tmp:
         temp = Path(tmp.name)
         try:
@@ -154,7 +161,7 @@ def replace(path, expected, data):
             temp.unlink(missing_ok=True)
 
 
-def review(catalog, doc, related, ancestor, task):
+def review(catalog, doc, related, ancestor, task, save=replace):
     try:
         if not markdown(doc) or doc == INDEX or doc not in catalog.docs:
             raise ValueError("Файл вне списка проверки")
@@ -173,10 +180,10 @@ def review(catalog, doc, related, ancestor, task):
             raise ValueError("Codex не вернул исправленный документ")
         if context(catalog, doc, related, ancestor, task) != packet:
             raise ValueError("Контекст изменился во время проверки")
-        defect = defects(catalog, doc, packet["document"], new)
+        defect = defects(doc, packet["document"], new)
         if defect:
             return "unknown", defect
-        replace(doc, packet["document"].encode(), (new.rstrip("\n") + "\n").encode())
+        save(doc, packet["document"].encode(), (new.rstrip("\n") + "\n").encode())
         return "fixed", edit["reason"]
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         return "unknown", str(exc)

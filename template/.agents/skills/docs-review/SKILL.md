@@ -1,6 +1,6 @@
 ---
 name: docs-review
-description: Run the project's manual documentation review or preview its file selection.
+description: Review project documentation, preview the selected pages, or generate a patch of proposed edits.
 ---
 
-From the root of the current Git worktree, run `bin/docs review`. Pass the user's requested options, including `--plan` for a preview or `--all` for every registered page. Use the command's default selection when no option is given. Wait for completion and report the outcome in Russian, including any pages left unchecked.
+From the root of the current Git worktree, run `bin/docs review`. Use `--plan` to list the selected pages and models, `--dry-run` to preview the actual edits, or `--all` to select every eligible page. For a dry run, save stdout to a temporary patch outside the worktree and give the user the patch path. Apply it only if requested. Use the command's default selection when no option is given. Wait for completion and report the outcome in Russian, including any pages left unchecked.

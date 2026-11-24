@@ -1,8 +1,9 @@
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import json
 from pathlib import Path
 import runpy
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -86,6 +87,60 @@ class Update(unittest.TestCase):
         self.invoke(*self.projects, reviewer=lambda *_: self.fail("Unexpected model call"))
         self.assertEqual([git(p, "rev-parse", "HEAD") for p in self.projects], updated)
 
+    def test_unchanged_pristine_paths_block_the_stamp(self):
+        project = self.root / "other-format"
+        shutil.copytree(self.projects[0], project, ignore=shutil.ignore_patterns(".git"))
+        other_format = "sha256" if git(self.source, "rev-parse", "--show-object-format") == "sha1" else "sha1"
+        git(project, "init", "-qb", "main", f"--object-format={other_format}")
+        commit(project, "Install template in an independent repository")
+        src = self.source / "template"
+        reviewer = "tools/docs/reviewer.py"
+        with (src / reviewer).open("a") as file:
+            file.write("\n# New review behavior\n")
+        (src / "AGENTS.md").unlink()
+        (src / "docs-map.yaml").chmod(0o755)
+        commit(self.source, "Modify, delete and change a file mode")
+        def skip(folder, paths):
+            choices = [dict(path=p, action="keep", content="", reason="Keep local") for p in paths]
+            for choice in choices:
+                if choice["path"] == reviewer:
+                    choice.update(action="adapt", content=(folder / "before" / reviewer).read_text())
+            return choices, "Simulated incomplete integration"
+        head = git(project, "rev-parse", "HEAD")
+        with self.assertRaisesRegex(ValueError, "Пропущены изменения шаблона") as error:
+            self.invoke(project, reviewer=skip)
+        for path in [reviewer, "AGENTS.md", "docs-map.yaml", "new-hook"]:
+            self.assertIn(path, str(error.exception))
+        self.assertEqual(git(project, "rev-parse", "HEAD"), head)
+        self.assertEqual(git(self.source, "for-each-ref", "refs/orca/releases"), "")
+
+    def test_local_equivalents_can_be_kept_and_new_files_adapted(self):
+        project = self.projects[0]
+        (project / "docs-map.yaml").chmod(0o755)
+        commit(project, "Customize file mode")
+        with (self.source / "template/docs-map.yaml").open("a") as file:
+            file.write("\n# Upstream revision\n")
+        commit(self.source, "Update the map")
+        def integrate(folder, paths):
+            return [dict(path="docs-map.yaml", action="keep", reason="Local equivalent"),
+                    dict(path="new-hook", action="adapt", content="#!/bin/sh\necho ready\n", reason="Local hook")], "Integrated"
+        self.invoke(project, reviewer=integrate)
+        self.assertNotIn("Upstream revision", (project / "docs-map.yaml").read_text())
+        self.assertTrue((project / "docs-map.yaml").stat().st_mode & 0o100)
+        self.assertEqual((project / "new-hook").read_text(), "#!/bin/sh\necho ready\n")
+        self.assertEqual(json.loads(self.invoke("--inspect", project))[0]["status"], "current")
+
+    def test_warns_only_for_a_dirty_default_source_and_keeps_json_clean(self):
+        (self.source / "template/draft").write_text("uncommitted\n")
+        with redirect_stderr(StringIO()) as warnings:
+            rows = json.loads(self.invoke("--inspect", self.projects[0]))
+        self.assertIn("незакоммиченные", warnings.getvalue())
+        self.assertIn(git(self.source, "rev-parse", "HEAD")[:12], warnings.getvalue())
+        self.assertNotIn("draft", rows[0]["files"])
+        with redirect_stderr(StringIO()) as warnings:
+            self.invoke("--source-ref", "HEAD", "--plan", self.projects[0])
+        self.assertEqual(warnings.getvalue(), "")
+
     def test_legacy_and_unrelated_repos(self):
         # This clone's first commit is exactly the template tree, as in legacy projects.
         legacy = self.root / "legacy"
@@ -101,12 +156,18 @@ class Update(unittest.TestCase):
     def test_late_preparation_failure_is_nonmutating(self):
         first, second = self.projects
         original = git(first, "rev-parse", "HEAD")
+        report = self.root / "report.json"
         def blocked(folder, paths):
             if git(folder / "project", "remote", "get-url", "origin") == second.as_uri():
                 raise ValueError("needs a decision")
             return [{"path": p, "action": "upstream", "reason": "New file"} for p in paths], "Checked"
         with self.assertRaisesRegex(ValueError, "needs a decision"):
-            self.invoke(first, second, reviewer=blocked)
+            self.invoke(first, second, reviewer=blocked, report=report)
+        rows = json.loads(report.read_text())["projects"]
+        self.assertEqual([row["status"] for row in rows], ["skipped", "failed"])
+        self.assertIn("подготовлен", rows[0]["reason"])
+        self.assertEqual(rows[1]["reason"], "needs a decision")
+        self.assertEqual(git(self.source, "for-each-ref", "refs/orca/releases"), "")
         self.assertEqual(git(first, "rev-parse", "HEAD"), original)
         self.assertFalse((second / "new-hook").exists())
         (second / "in-progress").touch()
@@ -152,7 +213,35 @@ class Update(unittest.TestCase):
         data = json.loads(report.read_text())
         self.assertEqual(data["state"], "failed")
         self.assertIn("незакоммиченные", data["message"])
-        self.assertEqual([row["status"] for row in data["projects"]], ["failed", "failed"])
+        self.assertEqual([row["status"] for row in data["projects"]], ["skipped", "failed"])
+        self.assertIn("до подготовки", data["projects"][0]["reason"])
+        self.assertIn("незакоммиченные", data["projects"][1]["reason"])
+
+    def test_late_apply_failure_keeps_applied_commits_and_marks_waiting_projects(self):
+        first, second = self.projects
+        third = self.root / "third"
+        git(self.root, "clone", "-q", str(first), str(third))
+        old = git(second, "rev-parse", "HEAD")
+        third_head = git(third, "rev-parse", "HEAD")
+        # Clean ignores this local file, but the final merge must preserve it.
+        with (second / ".git/info/exclude").open("a") as file:
+            file.write("\nnew-hook\n")
+        (second / "new-hook").write_text("local file\n")
+        report = self.root / "report.json"
+        with self.assertRaises(ValueError):
+            self.invoke(first, second, third, report=report)
+        result = json.loads(report.read_text())
+        self.assertEqual(result["state"], "failed")
+        rows = result["projects"]
+        self.assertEqual([row["status"] for row in rows], ["updated", "failed", "skipped"])
+        self.assertEqual(rows[0]["commit"], git(first, "rev-parse", "HEAD"))
+        self.assertIn("new-hook", rows[1]["reason"])
+        self.assertIn("подготовлен", rows[2]["reason"])
+        self.assertEqual(git(second, "rev-parse", "HEAD"), old)
+        self.assertEqual(git(third, "rev-parse", "HEAD"), third_head)
+        self.assertEqual((second / "new-hook").read_text(), "local file\n")
+        new = git(self.source, "rev-parse", "HEAD:template")
+        self.assertEqual(git(self.source, "rev-parse", f"refs/orca/releases/{new}"), git(self.source, "rev-parse", "HEAD"))
 
 
 class Validation(unittest.TestCase):

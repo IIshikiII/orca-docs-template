@@ -23,3 +23,33 @@ test('rolls out just the checked project at the displayed revisions', async () =
   assert.deepEqual(view.refusals, [])
   await view.unmount()
 })
+
+test('shows the failed project and why the other project was skipped', async () => {
+  const source = {path: '/harness', branch: 'main', head: 'abc'}
+  const projects = ['Alpha', 'Beta'].map(name => ({...source, name, path: '/' + name, status: 'update',
+    files: ['AGENTS.md'], reason: ''}))
+  let polled: () => void
+  const reportRead = new Promise<void>(resolve => { polled = resolve })
+  const view = await mount(panel, {host: mockHost({requests: {
+    'rollout.list': () => ({source, sources: [source], projects}),
+    'rollout.start': () => ({message: 'Открыт терминал', report: '/report'}),
+    'rollout.report': () => {
+      polled()
+      return {state: 'failed', message: '', projects: [
+        {...projects[0], status: 'failed', reason: 'Пропущены изменения шаблона: AGENTS.md', commit: ''},
+        {...projects[1], status: 'skipped', reason: 'Раскатка остановилась до подготовки проекта.', commit: ''}
+      ]}
+    }
+  }})})
+  await view.toggle({label: 'Alpha'})
+  await view.toggle({label: 'Beta'})
+  await view.press({text: 'Обновить выбранные (2)'})
+  await reportRead
+  await view.settled()
+  for (const text of ['Ошибка', 'Пропущены изменения шаблона: AGENTS.md', 'Пропущен',
+    'Раскатка остановилась до подготовки проекта.']) {
+    assert.ok(view.find({text}), text)
+  }
+  assert.deepEqual(view.errors, [])
+  await view.unmount()
+})

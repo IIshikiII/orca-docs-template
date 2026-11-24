@@ -41,6 +41,22 @@ def contents(path):
     return Path(path).read_bytes()
 
 
+def link_paths(doc, text, limit=None):
+    targets = re.findall(r"\]\(([^\s()]+)\)", text)
+    for target in dict.fromkeys(targets[:limit]):
+        url = urlsplit(target)
+        if url.scheme or url.netloc or not url.path or url.path.startswith("/"):
+            continue
+        path = posixpath.normpath(posixpath.join(posixpath.dirname(doc), unquote(url.path)))
+        if path != ".." and not path.startswith("../"):
+            yield path
+
+
+def link_exists(path):
+    # A review produces the index even when its creation is only part of a preview patch.
+    return path == INDEX or regular(path)
+
+
 class Catalog:
     def __init__(self):
         self.files = sorted(names("ls-files", "--cached", "--others", "--exclude-standard", "-z"))
@@ -62,14 +78,8 @@ class Catalog:
                 raise ValueError(f"Не задан исполнитель для {grade}")
 
     @lru_cache(maxsize=None)
-    def link_info(self, doc, target):
-        url = urlsplit(target)
-        if url.scheme or url.netloc or not url.path or url.path.startswith("/"):
-            return None
-        path = posixpath.normpath(posixpath.join(posixpath.dirname(doc), unquote(url.path)))
-        if path.startswith("../") or path == "..":
-            return None
-        exists = regular(path)
+    def link_info(self, path):
+        exists = link_exists(path)
         result = {"path": path, "exists": exists}
         if exists and path in self.document_paths:
             if path == INDEX:
@@ -80,8 +90,7 @@ class Catalog:
         return result
 
     def links(self, doc, text):
-        targets = re.findall(r"\]\(([^\s()]+)\)", text)
-        return [info for url in dict.fromkeys(targets[:30]) if (info := self.link_info(doc, url))]
+        return [self.link_info(path) for path in link_paths(doc, text, limit=30)]
 
     def grade(self, doc):
         grade = self.config["default_grade"]

@@ -7,7 +7,7 @@ type Source = {path: string; head: string; branch: string}
 type Project = Source & {name: string; status: 'update' | 'current' | 'blocked' | 'stamp'; files: string[]; reason: string}
 type Catalog = {source: Source; sources: Source[]; projects: Project[]}
 type Progress = {path: string; name: string; branch: string; commit: string; reason: string
-  status: 'pending' | 'prepared' | 'updated' | 'current' | 'failed'}
+  status: 'pending' | 'prepared' | 'updated' | 'current' | 'failed' | 'skipped'}
 type Report = {state: 'starting' | 'running' | 'done' | 'failed'; message: string; projects: Progress[]}
 declare module 'orca' {
   interface PluginRequests {
@@ -30,7 +30,8 @@ let reportPath = ''
 let timer: ReturnType<typeof setTimeout> | undefined
 
 const statusLabel: Record<Progress['status'], string> = {
-  pending: 'В очереди', prepared: 'Подготовлено', updated: 'Обновлён', current: 'Уже актуален', failed: 'Ошибка'
+  pending: 'В очереди', prepared: 'Подготовлено', updated: 'Обновлён', current: 'Уже актуален',
+  failed: 'Ошибка', skipped: 'Пропущен'
 }
 const stateLabel: Record<Report['state'], string> = {
   starting: 'Запускается', running: 'Выполняется', done: 'Готово', failed: 'Не удалось'
@@ -48,9 +49,8 @@ async function poll() {
     const next = await plugin.request('rollout.report', {report: reportPath}, {timeoutMs: 15000})
     set(progress, next)
     if (next.state === 'done' || next.state === 'failed') {
-      const finished = next.state === 'done'
       stopTracking()
-      if (finished) void reload(lastSource)
+      void reload(lastSource)
       return
     }
   } catch (error) {
@@ -181,6 +181,7 @@ export default function Updates() {
         <Stack gap="xs">
           <Text size="sm">{p.name}</Text>
           <Text size="xs" muted>{(p.branch ? p.branch + ' · ' : '') + p.path}</Text>
+          {p.reason ? <Text size="xs">{p.reason}</Text> : null}
         </Stack>
         <Text size="xs">{statusLabel[p.status] + (p.commit ? ' · ' + p.commit.slice(0, 8) : '')}</Text>
       </Row>) : <Text size="xs" muted>Жду первый отчёт из терминала.</Text>}

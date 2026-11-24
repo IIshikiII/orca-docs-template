@@ -25,7 +25,8 @@ with open(os.environ['CALLS'], 'a') as calls:
     calls.write(p['path'] + '\\n')
 if p.get('audit'):
     if 'LinkToMissing' in p['document']:
-        answer = dict(status='fixed', document='# Fixed\\n\\n[gone](missing.md)\\n', reason='Matched the source')
+        page = p['document'].replace('STALE LinkToMissing', 'Fixed') + '\\n[gone](missing.md)\\n'
+        answer = dict(status='fixed', document=page, reason='Matched the source')
     elif 'DropHeader' in p['document']:
         answer = dict(status='fixed', document='# Fixed\\n', reason='Matched the source')
     else:
@@ -95,12 +96,63 @@ pathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_text(json.dumps(answer))
         self.assertNotIn("DOCS_INDEX.md", self.cmd("bin/docs", "review", "--plan").stdout)
 
     def test_fix_that_links_to_a_missing_file_is_not_written(self):
-        text = "# Auth\n\nSTALE LinkToMissing\n"
+        text = "# Auth\n\nSTALE LinkToMissing\n" + "[Token](src/token.py)\n" * 30
         self.write("services/auth/README.md", text)
         result = self.cmd("bin/docs", "review", success=False)
         self.assertIn("Не проверен", result.stdout)
         self.assertIn("missing.md", result.stdout)
         self.assertEqual((self.root / "services/auth/README.md").read_text(), text)
+
+    def test_dry_run_patch_applies_to_dirty_pages_and_stale_index(self):
+        tracked = "services/auth/README.md"
+        self.write(tracked, "Staged text\n")
+        self.cmd("git", "add", tracked)
+        original = b"STALE in worktree\r\nMissing final newline"
+        (self.root / tracked).write_bytes(original)
+        new = 'services/auth/Guide "v2"\té.md'
+        self.write(new, "STALE")
+        (self.root / new).chmod(0o755)
+        index = (self.root / "DOCS_INDEX.md").read_bytes()
+        staged = self.cmd("git", "diff", "--cached").stdout
+
+        result = subprocess.run(["bin/docs", "review", "--all", "--dry-run"], cwd=self.root, env=self.env,
+                                capture_output=True, check=True)
+        self.assertIn("Предложена правка", result.stderr.decode())
+        self.assertTrue(result.stdout.startswith(b"diff --git "))
+        self.assertNotIn("Выбрано".encode(), result.stdout)
+        self.assertEqual((self.root / tracked).read_bytes(), original)
+        self.assertEqual((self.root / new).read_bytes(), b"STALE")
+        self.assertEqual((self.root / "DOCS_INDEX.md").read_bytes(), index)
+        self.assertEqual(self.cmd("git", "diff", "--cached").stdout, staged)
+        calls = self.log.read_bytes()
+        patch = self.root.parent / "review.patch"
+        patch.write_bytes(result.stdout)
+        self.cmd("git", "apply", "--check", str(patch))
+        self.cmd("git", "apply", str(patch))
+        self.assertEqual((self.root / tracked).read_bytes(), b"# Fixed\n")
+        self.assertEqual((self.root / new).read_bytes(), b"# Fixed\n")
+        self.assertTrue((self.root / new).stat().st_mode & 0o100)
+        self.assertEqual(self.cmd("git", "diff", "--cached").stdout, staged)
+        self.cmd("bin/docs", "index", "--check")
+        self.assertEqual(self.log.read_bytes(), calls)
+
+    def test_dry_run_missing_index_and_unchecked_page(self):
+        index = self.root / "DOCS_INDEX.md"
+        index.unlink()
+        page = "services/auth/README.md"
+        self.write(page, "STALE LinkToMissing")
+        result = self.cmd("bin/docs", "review", "--dry-run", success=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("missing.md", result.stderr)
+        self.assertNotIn("missing.md", result.stdout)
+        self.assertFalse(index.exists())
+        patch = self.root.parent / "review.patch"
+        patch.write_text(result.stdout)
+        self.cmd("git", "apply", str(patch))
+        self.cmd("bin/docs", "index", "--check")
+        self.assertEqual((self.root / page).read_text(), "STALE LinkToMissing")
+        self.write(page, "Current")
+        self.assertEqual(self.cmd("bin/docs", "review", "--dry-run").stdout, "")
 
     def test_fix_that_drops_frontmatter_is_not_written(self):
         text = "---\nname: billing\ndescription: Billing guide\n---\n\nSTALE DropHeader\n"

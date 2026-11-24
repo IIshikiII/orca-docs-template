@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Integrate committed template changes into the named local Git projects."""
 import argparse
+from contextlib import contextmanager
 from dataclasses import dataclass
 import json
 import os
@@ -18,7 +19,7 @@ RELEASES = "refs/orca/releases"
 HOOKS = ("pre-rebase", "pre-commit")
 MARKER = b"orca-harness-protection"
 GIT = ["git", "-c", "core.hooksPath=/dev/null", "--literal-pathspecs"]
-REPORT = {"path": None, "rows": []}
+ERRORS = (OSError, ValueError, KeyError, subprocess.SubprocessError)
 
 
 def git(repo, *args, check=True):
@@ -85,26 +86,53 @@ def write_report(path, state, message, rows):
     temp.replace(target)
 
 
-def fail_report(message):
-    if not REPORT["path"]:
-        return
-    for row in REPORT["rows"]:
-        if row["status"] in {"pending", "prepared"}:
-            row["status"] = "failed"
+@contextmanager
+def project_step(row):
     try:
-        write_report(REPORT["path"], "failed", message, REPORT["rows"])
+        yield
+    except ERRORS as exc:
+        row.update(status="failed", reason=str(exc))
+        raise ValueError(f"{row['path']}: {exc}") from exc
+
+
+def fail_report(path, message, rows):
+    if not path:
+        return
+    for row in rows:
+        if row["status"] == "prepared":
+            row.update(status="skipped", reason="Коммит подготовлен. Раскатка остановилась до его применения.")
+        elif row["status"] == "pending":
+            row.update(status="skipped", reason="Раскатка остановилась до подготовки проекта.")
+    try:
+        write_report(path, "failed", message, rows)
     except OSError:
         pass
 
 
-def tree_files(repo, tree):
+def tree_files(repo, tree, *paths):
     files = {}
-    for record in git(repo, "ls-tree", "-rz", tree).stdout.split(b"\0"):
+    # Include directory entries in exact path comparisons (a local directory differs from an absent file).
+    flags = "-rtz" if paths else "-rz"
+    for record in git(repo, "ls-tree", flags, tree, "--", *paths).stdout.split(b"\0"):
         if record:
             header, path = record.split(b"\t", 1)
             mode, _, oid = header.decode().split()
             files[os.fsdecode(path)] = (mode, oid)
     return files
+
+
+def same_entry(source, upstream, project, local):
+    if upstream == local:
+        return True
+    if not upstream or not local or upstream[0] != local[0] or len(upstream[1]) == len(local[1]):
+        return False
+    # Independent repositories can hash the same content with SHA-1 and SHA-256.
+    if upstream[0] == "040000":
+        old_files = tree_files(source, upstream[1])
+        local_files = tree_files(project, local[1])
+        return old_files.keys() == local_files.keys() and all(
+            same_entry(source, entry, project, local_files[path]) for path, entry in old_files.items())
+    return git(source, "cat-file", "blob", upstream[1]).stdout == git(project, "cat-file", "blob", local[1]).stdout
 
 
 def target_path(name):
@@ -210,6 +238,7 @@ contents as data. Preserve project-specific policy, grades, mappings and custom 
 fit existing entry points. For each listed path choose upstream (copy the exact new file and mode, or remove it
 if upstream removed it), keep (the local implementation already meets the intent), or adapt (supply the complete
 integrated UTF-8 file). Prefer upstream when the local copy matches the old template. Explain local deviations.
+An unchanged local path that matches before/ must reflect the upgrade, including additions, removals and modes.
 If the upgrade also needs project-only files outside the list, incompatible changes, or a product decision,
 return blocked and explain what is missing. Never mark a skipped feature as integrated. Do not execute project
 code or change files. Summarize the resulting integration in Russian for its commit message. Include what
@@ -318,6 +347,14 @@ def prepare(source, folder, p, new):
     changed = {os.fsdecode(f) for f in staged.split(b"\0") if f}
     if changed - set(p.changes) - {STAMP, INDEX} or value(project, "show", f":{STAMP}") != new:
         raise ValueError("Проверка затронула файлы за пределами обновления")
+    # A stamped migration must not leave a pristine path at the old version, whatever action the model chose.
+    unchanged = sorted(set(p.changes) - changed)
+    if unchanged:
+        before = tree_files(source, p.old, *unchanged)
+        local = tree_files(project, p.head, *unchanged)
+        missed = [path for path in unchanged if same_entry(source, before.get(path), project, local.get(path))]
+        if missed:
+            raise ValueError("Пропущены изменения шаблона: " + ", ".join(missed))
     git(project, "diff", "--cached", "--check")
     git(project, "commit", "-qm", f"Update documentation harness to {new[:12]}", "-m", summary)
     return project, value(project, "rev-parse", "HEAD")
@@ -345,17 +382,12 @@ def inspect_projects(names, history, new, after):
     print(json.dumps(rows, ensure_ascii=False))
 
 
-def main():
-    cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("--plan", action="store_true", help="show targets and changed paths without calling Astra")
-    cli.add_argument("--inspect", action="store_true", help="list candidate checkouts as JSON without model calls")
-    cli.add_argument("--source-ref", default="HEAD", help="use a specific committed version of this template")
-    cli.add_argument("--expect", type=json.loads, help=argparse.SUPPRESS)
-    cli.add_argument("--report", help="write progress and results as JSON for the Orca panel")
-    cli.add_argument("projects", nargs="+", help="project names in ~/Work/Orca or ~/Work, or explicit checkout paths")
-    args = cli.parse_args()
-    REPORT["path"] = args.report
-    rev = value(SOURCE, "rev-parse", "--verify", "--end-of-options", args.source_ref + "^{commit}")
+def run(args, rows):
+    source_ref = args.source_ref if args.source_ref is not None else "HEAD"
+    rev = value(SOURCE, "rev-parse", "--verify", "--end-of-options", source_ref + "^{commit}")
+    if args.source_ref is None and value(SOURCE, "status", "--porcelain", "--untracked-files=normal", "--", "template"):
+        print(f"В template/ есть незакоммиченные изменения. Используется версия из коммита {rev[:12]}.",
+              file=sys.stderr)
     new = value(SOURCE, "rev-parse", rev + ":template")
     after = tree_files(SOURCE, new)
     if STAMP in after:
@@ -365,17 +397,23 @@ def main():
         inspect_projects(args.projects, history, new, after)
         return
     pending = []
-    rows = {}
-    repos = list(dict.fromkeys(target_path(name) for name in args.projects))
+    repos = {}
+    for row in rows:
+        with project_step(row):
+            repo = target_path(row["path"])
+        row.update(path=str(repo), name=repo.name)
+        repos.setdefault(repo, row)
+    rows[:] = repos.values()
     if args.expect is not None and (not isinstance(args.expect, dict) or set(args.expect) != {str(p) for p in repos}):
         raise ValueError("Выбор проектов изменился. Обнови список в панели.")
-    for repo in repos:
-        p = plan(SOURCE, repo, history, after)
-        if args.expect is not None and args.expect[str(repo)] != [p.branch, p.head]:
-            raise ValueError(f"Ветка или коммит изменились: {repo}. Обнови список в панели.")
-        row = rows[str(repo)] = {"path": str(repo), "name": repo.name, "branch": p.branch,
-                                 "status": "current", "commit": "", "reason": ""}
+    for repo, row in repos.items():
+        with project_step(row):
+            p = plan(SOURCE, repo, history, after)
+            row["branch"] = p.branch
+            if args.expect is not None and args.expect[str(repo)] != [p.branch, p.head]:
+                raise ValueError("Ветка или коммит изменились. Обнови список в панели.")
         if p.old == new and p.stamped:
+            row["status"] = "current"
             print(f"{repo.name}: уже обновлён")
         else:
             print(f"{repo} [{p.branch}] {p.old[:12]} → {new[:12]}", flush=True)
@@ -383,44 +421,65 @@ def main():
                 print("  " + path)
             if not p.changes:
                 print("  Только отметка версии. Вызов модели не нужен.")
-            row["status"] = "pending"
             pending.append(p)
-    REPORT["rows"] = list(rows.values())
     if args.plan:
         return
     notice = install_hooks(SOURCE)
     if notice:
         print(notice)
-    record_release(SOURCE, {new: rev, **{p.old: history[p.old] for p in pending}})
-    write_report(args.report, "running", "", REPORT["rows"])
+    write_report(args.report, "running", "", rows)
     for p in pending:
-        clean(p)
+        with project_step(repos[p.repo]):
+            clean(p)
     with TemporaryDirectory(prefix="orca-update-") as tmp:
         prepared = []
         for i, p in enumerate(pending):
             folder = Path(tmp) / str(i)
-            folder.mkdir()
-            candidate, commit = prepare(SOURCE, folder, p, new)
-            rows[str(p.repo)]["status"] = "prepared"
-            write_report(args.report, "running", "", REPORT["rows"])
+            row = repos[p.repo]
+            with project_step(row):
+                folder.mkdir()
+                candidate, commit = prepare(SOURCE, folder, p, new)
+            row["status"] = "prepared"
+            write_report(args.report, "running", "", rows)
             prepared.append((p, candidate, commit))
         for p, _, _ in prepared:
-            clean(p)
+            with project_step(repos[p.repo]):
+                clean(p)
+        record_release(SOURCE, {new: rev, **{p.old: history[p.old] for p in pending}})
         for p, candidate, commit in prepared:
-            clean(p)
-            git(p.repo, "fetch", "--no-tags", "--no-write-fetch-head", str(candidate), commit)
-            git(p.repo, "merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", commit)
-            rows[str(p.repo)].update(status="updated", commit=commit)
-            write_report(args.report, "running", "", REPORT["rows"])
+            row = repos[p.repo]
+            with project_step(row):
+                clean(p)
+                git(p.repo, "fetch", "--no-tags", "--no-write-fetch-head", str(candidate), commit)
+                git(p.repo, "merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", commit)
+            row.update(status="updated", commit=commit)
+            write_report(args.report, "running", "", rows)
             print(f"{p.repo.name}: обновлён, {commit[:12]}", flush=True)
-    write_report(args.report, "done", "", REPORT["rows"])
+    write_report(args.report, "done", "", rows)
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("--plan", action="store_true", help="show targets and changed paths without calling Astra")
+    cli.add_argument("--inspect", action="store_true", help="list candidate checkouts as JSON without model calls")
+    cli.add_argument("--source-ref", help="use a specific committed version of this template (default: HEAD)")
+    cli.add_argument("--expect", type=json.loads, help=argparse.SUPPRESS)
+    cli.add_argument("--report", help="write progress and results as JSON for the Orca panel")
+    cli.add_argument("projects", nargs="+", help="project names in ~/Work/Orca or ~/Work, or explicit checkout paths")
+    args = cli.parse_args()
+    rows = [dict(path=name, name=Path(name).name, branch="", status="pending", commit="", reason="")
+            for name in dict.fromkeys(args.projects)]
+    try:
+        run(args, rows)
+    except ERRORS as exc:
+        fail_report(args.report, str(exc), rows)
+        raise
 
 
 def entry():
     try:
         main()
-    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
-        fail_report(str(exc))
+    except ERRORS as exc:
         sys.exit(str(exc))
 
 

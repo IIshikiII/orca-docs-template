@@ -1,6 +1,6 @@
 import {execFile} from 'node:child_process'
 import {randomUUID} from 'node:crypto'
-import {mkdir, readFile} from 'node:fs/promises'
+import {mkdir, readFile, realpath} from 'node:fs/promises'
 import {homedir} from 'node:os'
 import {basename, dirname, isAbsolute, join, resolve, sep} from 'node:path'
 import {promisify} from 'node:util'
