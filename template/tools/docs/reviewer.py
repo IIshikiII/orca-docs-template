@@ -28,6 +28,7 @@ def context(catalog, doc, related, ancestor, task):
         raise ValueError("Документ слишком велик для проверки целиком")
     current = raw.decode("utf-8")
     rules = meta.get("also_check_when", [])
+    changed = set(related)
     sources = []
     for p in catalog.files:
         if not source_file(p):
@@ -35,10 +36,10 @@ def context(catalog, doc, related, ancestor, task):
         linked = matches(p, rules)
         mentioned = p in current
         same_area = catalog.related(doc, p)
-        if not (p in related or linked or mentioned or same_area or doc == OVERVIEW):
+        if not (p in changed or linked or mentioned or same_area or doc == OVERVIEW):
             continue
         # Keep examples and tests near implementation. Limit unrelated text on full runs.
-        priority = (p not in related, not mentioned, not linked, not same_area,
+        priority = (p not in changed, not mentioned, not linked, not same_area,
                     len(Path(p).parts), p)
         sources.append((priority, p))
     evidence = {}
@@ -50,8 +51,8 @@ def context(catalog, doc, related, ancestor, task):
         if not regular(p):
             continue
         with open(p, "rb") as file:
-            data = file.read(min(7000, remaining) + 1)
-        limit = min(7000, remaining)
+            data = file.read(min(12000, remaining) + 1)
+        limit = min(12000, remaining)
         evidence[p] = data[:limit].decode("utf-8", "replace")
         if len(data) > limit:
             evidence[p] += "\n[… фрагмент файла …]"
@@ -70,7 +71,7 @@ def context(catalog, doc, related, ancestor, task):
                 budget -= min(len(data), budget)
     overview = "" if doc == OVERVIEW else catalog.overview
     return dict(path=doc, purpose=meta.get("purpose", ""), task=task, overview=overview,
-                document=current, changed_paths=related[:100], diff=diffs, sources=evidence,
+                document=current, links=catalog.links(doc, current), changed_paths=related[:100], diff=diffs, sources=evidence,
                 further_sources=[p for _, p in ordered if p not in evidence][:40])
 
 

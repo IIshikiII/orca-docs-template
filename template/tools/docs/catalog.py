@@ -1,9 +1,11 @@
 from collections import defaultdict
 from functools import lru_cache
 import os
+import posixpath
+import re
 from pathlib import Path, PurePosixPath
 import subprocess
-from urllib.parse import quote
+from urllib.parse import quote, unquote, urlsplit
 
 import yaml
 
@@ -57,6 +59,28 @@ class Catalog:
             reviewer = self.config["reviewers"][grade]
             if not reviewer["model"] or not reviewer["effort"]:
                 raise ValueError(f"Не задан исполнитель для {grade}")
+
+    @lru_cache(maxsize=None)
+    def link_info(self, doc, target):
+        url = urlsplit(target)
+        if url.scheme or url.netloc or not url.path or url.path.startswith("/"):
+            return None
+        path = posixpath.normpath(posixpath.join(posixpath.dirname(doc), unquote(url.path)))
+        if path.startswith("../") or path == "..":
+            return None
+        exists = regular(path)
+        result = {"path": path, "exists": exists}
+        if exists and markdown(path):
+            if path == INDEX:
+                result["summary"] = f"Сгенерированный реестр, {len(self.docs)} записей."
+            else:
+                with open(path, "rb") as file:
+                    result["summary"] = file.read(600).decode("utf-8", "replace")
+        return result
+
+    def links(self, doc, text):
+        targets = re.findall(r"\]\(([^\s()]+)\)", text)
+        return [info for url in dict.fromkeys(targets[:30]) if (info := self.link_info(doc, url))]
 
     def grade(self, doc):
         grade = self.config["default_grade"]
