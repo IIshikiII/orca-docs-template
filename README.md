@@ -1,36 +1,53 @@
-# Orca documentation template
+# Orca Docs Template
 
-Create a project from Orca's template panel in the right sidebar, or run `orca-new my-app` in a terminal. The project gets an independent Git repository under `~/Work/Orca/my-app`. Open the panel from the terminal with `orca-ide plugin open local.docs-project`. In native Codex chat, type `/`, select `orca-new`, enter the project name and send.
+Find the documentation affected by a code change, review it with Codex, and inspect the proposed edits as a Git patch. Each project gets its own repository, documentation index, and review rules.
 
-Use the **+** next to the project to create a worktree. The first commit on main includes the documentation index, review rules and the project-local `docs-review` skill. In chat, select `docs-review` from the slash menu. Add `--plan` to list pages and models, `--dry-run` to generate a patch of the proposed edits, or `--all` for a full review. The equivalent terminal command is `docs review`.
+## Quick start
 
-New projects use the committed contents of `template/`. After changing its Markdown files, regenerate its index in a standalone Git checkout of the template contents and commit the updated files here. Existing projects have independent histories.
-
-The local installation uses the `orca-new` and `docs` links in `~/.local/bin`, the Orca panel from `plugin/`, and the user-level `skills/orca-new` skill linked into `~/.agents/skills/`. On another Linux host, install Git, Python 3.13+, PyYAML, Orca and a signed-in Codex CLI. Each project's `bin/docs` works independently of the panel and terminal shortcuts.
-
-## Update projects from the harness worktree
-
-In Orca's right sidebar, open the harness updates panel (`orca-ide plugin open local.docs-project --panel updates`). Select the source worktree and tick the destination projects. Expand the plan to inspect changed paths. Applying opens an Orca terminal for progress and the final commits. The panel shows the current operation for each project and a progress bar counting completed stages across the run. These stages cover checkout, Astra integration when needed, validation and commit preparation, and final application. The updater also prints each operation in the terminal. You can close the panel while the command runs. Refresh the list to see new versions. The panel uses registered local Git projects and pins the displayed template revision and target branches.
-
-In the harness project's native chat, choose `orca-update` from the slash menu and supply the destination project names or paths. Add `--plan` to preview. The skill is scoped to the harness development repository.
-
-Develop the harness in its own Orca project, **orca-docs-template**. Commit changes to `template/` in the worktree you intend to distribute. Run these commands from the root of that worktree. Names resolve under `~/Work/Orca/` and `~/Work/`. An explicit path selects a checkout elsewhere or distinguishes projects with the same name.
+On Linux, have Git configured with your name and email, Python 3.13+ with PyYAML, and Orca running with `orca-ide` on your PATH. From a terminal, create a project and preview its first review:
 
 ```bash
-./orca-update --plan my-app docs-harness-demo
-./orca-update my-app docs-harness-demo
+git clone https://github.com/IIshikiII/orca-docs-template.git
+cd orca-docs-template
+./orca-new my-app
+cd ~/Work/Orca/my-app
+bin/docs review --all --plan
 ```
 
-The plan prints each target, its checked-out branch, and the changed template paths. It costs no model calls. By default, the updater uses the committed template version in the calling worktree and warns on stderr if that worktree has pending template edits. Pass `--source-ref <revision>` to select a commit explicitly. Changes to the panel, project launcher or other host tools stay on the host.
+The project opens through Orca’s project list. The last command lists pages and their assigned models without making a model call. For an actual review, sign in to the Codex CLI and set accessible models in `docs-map.yaml`. Project documentation is in English. The panel, review explanations, and CLI messages are in Russian.
 
-Each new project records its installed template tree in `.orca-harness-version`. For older projects, the updater locates a matching template tree in their first-parent history. Existing application overviews belong to the project. The project regenerates its own index. An already-current project needs no model call. A matching legacy project only needs its version recorded.
+## Review a change
 
-Every distributed version is also pinned as a `refs/orca/releases/<tree>` ref in the harness repository, so rewriting the harness history cannot orphan a project stamp. The updater installs the `pre-rebase` and `pre-commit` guards from `hooks/` into the hooks directory shared by every worktree: a rebase or amend that would drop a released version is refused with an explanation, and `--no-verify` stays the deliberate override. The guards are host tooling and never enter `template/`.
+Suppose you change token expiry in an authentication service. The harness selects the service’s pages and any cross-module guides you mapped to its source files. Each reviewer gets the page, relevant source excerpts, and the available Git diff. You can inspect corrections before applying them.
 
-For each template delta, a read-only **GPT-6.2 Astra at high reasoning effort** examines the old and new template files and a disposable checkout of the project. It can accept upstream changes, retain a local equivalent, or write an adaptation that preserves project configuration. If the migration requires changes outside the listed files or a product decision, it stops with a reason. Astra's summary is stored in the update commit.
+| From the project root | Result |
+| --- | --- |
+| `bin/docs index` | Rebuild the Markdown index with links to every page. |
+| `bin/docs review --plan` | See which pages the current changes select and which models will review them. |
+| `bin/docs review --dry-run > /tmp/docs-review.patch` | Run the review and save proposed edits, including index changes, to a patch. |
+| `git apply --check /tmp/docs-review.patch` | Check that a saved patch applies. After reading it, apply it with `git apply /tmp/docs-review.patch`. |
+| `bin/docs review` | Run the review and write verified edits to the working tree. |
 
-Before committing, the updater compares the staged migration with each changed path that matched the old template in the project. If such a path still has its original Git object and mode, or an upstream addition is still absent, preparation stops and lists the missed paths. Once all targets pass preparation and the final preflight, the updater pins the release before applying the first commit. On failure, the panel shows the project and reason, the commits already applied, and which remaining projects were skipped before or after preparation.
+Use `--all` for a full review or `--base <ref>` to choose the baseline. Configure module boundaries, cross-module guides, and reviewer grades in the [example configuration](template/docs-map.yaml). See the [review guide](template/docs/maintenance/documentation.md) for selection rules, context limits, and unchecked pages.
 
-Run updates against clean target branches. The updater prepares all commits in local disposable checkouts, runs the integrated `bin/docs index`, `bin/docs index --check` and a model-free `bin/docs review --plan --all` in a network-isolated Linux Bubblewrap sandbox, and checks the staged diff. The review plan exercises the selectors, grades and `docs-map.yaml` that the index alone does not. These checks cover the documentation harness and must pass before any project is committed. A new hook or application integration may need its own behavioral test. After all preparations pass, each target fast-forwards locally to its update commit. No push is performed. If a target changes during final application, earlier successful targets keep their commits and a retry skips them. New worktrees inherit updates from their base branch; existing task branches receive them through the project's usual merge or rebase.
+## Optional Orca panel and chat shortcuts
 
-The updater requires Git, the signed-in Codex CLI and Bubblewrap on the local Linux host. The sandbox uses Python and PyYAML installed under `/usr`.
+The sidebar can create projects and update selected local checkouts. In the harness clone, link the commands and chat skill, then install the panel:
+
+```bash
+mkdir -p ~/.local/bin ~/.agents/skills
+ln -s "$PWD/orca-new" ~/.local/bin/orca-new
+ln -s "$PWD/docs" ~/.local/bin/docs
+ln -s "$PWD/skills/orca-new" ~/.agents/skills/orca-new
+orca-ide plugin install "$PWD/plugin"
+```
+
+Keep the clone in that location. The panel requires Orca 1.4.248+ and expects the Orca CLI at `~/.local/bin/orca-ide`. If your installation provides the CLI elsewhere, link its stable executable there. Follow the approval command printed by Orca, then run `orca-ide plugin open local.docs-project`. With `~/.local/bin` on your PATH, `docs` runs the current project’s command from any subdirectory. In chat, choose `orca-new` to create a project or `docs-review` inside a generated project.
+
+## Update an existing harness project
+
+From the harness clone, run `./orca-update --plan my-app` to see the committed template changes for that project. To apply them, use `./orca-update my-app` on a clean target branch. Application uses Codex and Linux Bubblewrap. The panel provides the same workflow with per-project progress. See the [maintainer guide](MAINTAINING.md) for version tracking, validation, and recovery after a partial rollout.
+
+## License
+
+[MIT](LICENSE). Generated projects carry the harness notice in `LICENSE.orca-docs-template`.
