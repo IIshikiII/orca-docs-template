@@ -194,9 +194,16 @@ class Update(unittest.TestCase):
 
     def test_report_records_progress_and_results(self):
         report = self.root / "report.json"
-        self.invoke(*self.projects, report=report)
+        def decide(folder, paths):
+            rows = json.loads(report.read_text())["projects"]
+            active = [row for row in rows if row.get("stage") == "Astra подбирает изменения"]
+            self.assertEqual(len(active), 1)
+            self.assertEqual((active[0]["stepsDone"], active[0]["stepsTotal"]), (1, 4))
+            return [dict(path=p, action="upstream", reason="New file") for p in paths], "Checked"
+        self.invoke(*self.projects, report=report, reviewer=decide)
         data = json.loads(report.read_text())
         self.assertEqual(data["state"], "done")
+        self.assertTrue(all(row["stepsDone"] == row["stepsTotal"] == 4 for row in data["projects"]))
         self.assertEqual([row["status"] for row in data["projects"]], ["updated", "updated"])
         self.assertEqual([row["name"] for row in data["projects"]], ["shop", "inventory"])
         self.assertTrue(all(len(row["commit"]) == 40 for row in data["projects"]))

@@ -1,14 +1,15 @@
 import {
   atom, Badge, Box, Button, Callout, Checkbox, Collapsible, EmptyState, Heading, IconButton,
-  Input, plugin, read, Row, Select, set, Skeleton, Stack, Text
+  Input, plugin, Progress, read, Row, Select, set, Skeleton, Stack, Text
 } from 'orca'
 
 type Source = {path: string; head: string; branch: string}
 type Project = Source & {name: string; status: 'update' | 'current' | 'blocked' | 'stamp'; files: string[]; reason: string}
 type Catalog = {source: Source; sources: Source[]; projects: Project[]}
-type Progress = {path: string; name: string; branch: string; commit: string; reason: string
+type ProjectProgress = {path: string; name: string; branch: string; commit: string; reason: string
+  stage?: string; stepsTotal?: number; stepsDone?: number
   status: 'pending' | 'prepared' | 'updated' | 'current' | 'failed' | 'skipped'}
-type Report = {state: 'starting' | 'running' | 'done' | 'failed'; message: string; projects: Progress[]}
+type Report = {state: 'starting' | 'running' | 'done' | 'failed'; message: string; projects: ProjectProgress[]}
 declare module 'orca' {
   interface PluginRequests {
     'rollout.list': {input: {sourcePath: string}; output: Catalog}
@@ -29,7 +30,7 @@ let lastSource = ''
 let reportPath = ''
 let timer: ReturnType<typeof setTimeout> | undefined
 
-const statusLabel: Record<Progress['status'], string> = {
+const statusLabel: Record<ProjectProgress['status'], string> = {
   pending: 'В очереди', prepared: 'Подготовлено', updated: 'Обновлён', current: 'Уже актуален',
   failed: 'Ошибка', skipped: 'Пропущен'
 }
@@ -125,8 +126,11 @@ function description(p: Project) {
 
 export default function Updates() {
   const state = read(catalog)
-  const busy = read(loading) || read(launching)
   const run = read(progress)
+  const tracking = !!reportPath && (run?.state === 'starting' || run?.state === 'running')
+  const busy = read(loading) || read(launching) || tracking
+  const total = run?.projects.reduce((sum, p) => sum + (p.stepsTotal ?? 0), 0) ?? 0
+  const completed = run?.projects.reduce((sum, p) => sum + (p.stepsDone ?? 0), 0) ?? 0
   const chosen = state?.projects.filter(p => read(selected).includes(p.path)) || []
   const filter = read(query).trim().toLocaleLowerCase()
   const filtered = state?.projects.filter(p => (p.name + ' ' + p.path).toLocaleLowerCase().includes(filter)) || []
@@ -177,14 +181,15 @@ export default function Updates() {
         <Heading level={3}>Результат</Heading>
         <Badge tone="neutral">{stateLabel[run.state]}</Badge>
       </Row>
-      {run.projects.length ? run.projects.map(p => <Row key={p.path} justify="between" align="center">
-        <Stack gap="xs">
+      {total ? <Progress label={`Завершено этапов: ${completed} из ${total}`} value={100 * completed / total}/> :
+        tracking ? <Progress label="Ожидание отчёта"/> : null}
+      {run.projects.length ? run.projects.map(p => <Stack key={p.path} gap="xs">
           <Text size="sm">{p.name}</Text>
           <Text size="xs" muted>{(p.branch ? p.branch + ' · ' : '') + p.path}</Text>
+          <Text size="sm">{(run.state === 'running' && p.stage || statusLabel[p.status]) +
+            (p.commit ? ' · ' + p.commit.slice(0, 8) : '')}</Text>
           {p.reason ? <Text size="xs">{p.reason}</Text> : null}
-        </Stack>
-        <Text size="xs">{statusLabel[p.status] + (p.commit ? ' · ' + p.commit.slice(0, 8) : '')}</Text>
-      </Row>) : <Text size="xs" muted>Жду первый отчёт из терминала.</Text>}
+      </Stack>) : null}
       {run.message ? <Text size="xs">{run.message}</Text> : null}
     </Box> : null}
   </Stack>

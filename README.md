@@ -10,7 +10,7 @@ The local installation uses the `orca-new` and `docs` links in `~/.local/bin`, t
 
 ## Update projects from the harness worktree
 
-In Orca's right sidebar, open the harness updates panel (`orca-ide plugin open local.docs-project --panel updates`). Select the source worktree and tick the destination projects. Expand the plan to inspect changed paths. Applying opens an Orca terminal for progress and the final commits. The panel follows the run through the report the updater writes and lists the state of every selected project, so the outcome does not depend on the terminal. You can close the panel while the command runs. Refresh the list to see new versions. The panel uses registered local Git projects and pins the displayed template revision and target branches.
+In Orca's right sidebar, open the harness updates panel (`orca-ide plugin open local.docs-project --panel updates`). Select the source worktree and tick the destination projects. Expand the plan to inspect changed paths. Applying opens an Orca terminal for progress and the final commits. The panel shows the current operation for each project and a progress bar counting completed stages across the run. These stages cover checkout, Astra integration when needed, validation and commit preparation, and final application. The updater also prints each operation in the terminal. You can close the panel while the command runs. Refresh the list to see new versions. The panel uses registered local Git projects and pins the displayed template revision and target branches.
 
 In the harness project's native chat, choose `orca-update` from the slash menu and supply the destination project names or paths. Add `--plan` to preview. The skill is scoped to the harness development repository.
 

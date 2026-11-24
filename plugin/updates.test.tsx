@@ -30,10 +30,21 @@ test('shows the failed project and why the other project was skipped', async () 
     files: ['AGENTS.md'], reason: ''}))
   let polled: () => void
   const reportRead = new Promise<void>(resolve => { polled = resolve })
+  let startedStage: () => void
+  const stageRead = new Promise<void>(resolve => { startedStage = resolve })
+  let firstPoll = true
   const view = await mount(panel, {host: mockHost({requests: {
     'rollout.list': () => ({source, sources: [source], projects}),
     'rollout.start': () => ({message: 'Открыт терминал', report: '/report'}),
     'rollout.report': () => {
+      if (firstPoll) {
+        firstPoll = false
+        startedStage()
+        return {state: 'running', message: '', projects: projects.map((p, i) => ({
+          ...p, status: 'pending', stage: i === 0 ? 'Astra подбирает изменения' : '',
+          stepsDone: i === 0 ? 1 : 0, stepsTotal: 4, commit: ''
+        }))}
+      }
       polled()
       return {state: 'failed', message: '', projects: [
         {...projects[0], status: 'failed', reason: 'Пропущены изменения шаблона: AGENTS.md', commit: ''},
@@ -44,6 +55,10 @@ test('shows the failed project and why the other project was skipped', async () 
   await view.toggle({label: 'Alpha'})
   await view.toggle({label: 'Beta'})
   await view.press({text: 'Обновить выбранные (2)'})
+  await stageRead
+  await view.settled()
+  assert.ok(view.find({role: 'progressbar', label: 'Завершено этапов: 1 из 8'}))
+  assert.ok(view.find({text: 'Astra подбирает изменения'}))
   await reportRead
   await view.settled()
   for (const text of ['Ошибка', 'Пропущены изменения шаблона: AGENTS.md', 'Пропущен',

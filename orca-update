@@ -3,6 +3,7 @@
 import argparse
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -317,7 +318,8 @@ def validate(project):
                              f"{lines[-1] if lines else run.returncode}")
 
 
-def prepare(source, folder, p, new):
+def prepare(source, folder, p, new, progress):
+    progress("Создание временной копии", 0)
     project = folder / "project"
     git(folder, "clone", "--no-local", "--depth=1", "--single-branch", "--branch", p.branch,
         "--no-tags", "--", p.repo.as_uri(), str(project))
@@ -327,6 +329,7 @@ def prepare(source, folder, p, new):
     if p.changes:
         snapshot(source, p.old, p.changes, folder / "before")
         snapshot(source, new, p.changes, folder / "after")
+        progress("Astra подбирает изменения", 1)
         decisions, summary = ask(folder, p.changes)
         notes = [f"{d['path']} [{d['action']}]: {d['reason']}" for d in decisions]
         summary += "\n\n" + "\n".join(notes)
@@ -339,6 +342,7 @@ def prepare(source, folder, p, new):
     for path in [*p.changes, STAMP]:
         if (project / path).is_file() or value(project, "ls-files", "--", path):
             git(project, "add", "-f", "-A", "--", path)
+    progress("Проверка харнеса и подготовка коммита", 2 if p.changes else 1)
     validate(project)
     git(project, "add", "--", INDEX)
     if git(project, "diff", "--quiet").returncode or value(project, "ls-files", "--others", "--exclude-standard"):
@@ -422,12 +426,19 @@ def run(args, rows):
             if not p.changes:
                 print("  Только отметка версии. Вызов модели не нужен.")
             pending.append(p)
+            row.update(stepsTotal=4 if p.changes else 3, stepsDone=0)
     if args.plan:
         return
     notice = install_hooks(SOURCE)
     if notice:
         print(notice)
     write_report(args.report, "running", "", rows)
+
+    def progress(row, stage, completed):
+        row.update(stage=stage, stepsDone=completed)
+        print(f"{row['name']}: {stage}", flush=True)
+        write_report(args.report, "running", "", rows)
+
     for p in pending:
         with project_step(repos[p.repo]):
             clean(p)
@@ -438,8 +449,8 @@ def run(args, rows):
             row = repos[p.repo]
             with project_step(row):
                 folder.mkdir()
-                candidate, commit = prepare(SOURCE, folder, p, new)
-            row["status"] = "prepared"
+                candidate, commit = prepare(SOURCE, folder, p, new, partial(progress, row))
+            row.update(status="prepared", stage="", stepsDone=row["stepsTotal"] - 1)
             write_report(args.report, "running", "", rows)
             prepared.append((p, candidate, commit))
         for p, _, _ in prepared:
@@ -449,10 +460,11 @@ def run(args, rows):
         for p, candidate, commit in prepared:
             row = repos[p.repo]
             with project_step(row):
+                progress(row, "Применение коммита", row["stepsDone"])
                 clean(p)
                 git(p.repo, "fetch", "--no-tags", "--no-write-fetch-head", str(candidate), commit)
                 git(p.repo, "merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", commit)
-            row.update(status="updated", commit=commit)
+            row.update(status="updated", commit=commit, stage="", stepsDone=row["stepsTotal"])
             write_report(args.report, "running", "", rows)
             print(f"{p.repo.name}: обновлён, {commit[:12]}", flush=True)
     write_report(args.report, "done", "", rows)
