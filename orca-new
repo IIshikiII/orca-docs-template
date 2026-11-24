@@ -11,19 +11,11 @@ import sys
 import tarfile
 import tempfile
 
-parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("name", help="New project folder in ~/Work")
-args = parser.parse_args()
-if not re.fullmatch(r"[\w][\w. -]{0,79}", args.name) or args.name.endswith((" ", ".")):
-    parser.error("Use 1–80 letters, digits, spaces, dots, underscores or hyphens. Start with a letter, digit or underscore.")
-source = Path(__file__).resolve().parent
-projects = Path.home() / "Work"
-dest = projects / args.name
-orca = shutil.which("orca-ide") or str(Path.home() / ".local/bin/orca-ide")
-try:
+def init_project(source, dest):
     if dest.exists() or dest.is_symlink():
-        sys.exit(f"Папка уже существует: {dest}")
+        raise FileExistsError(f"Папка уже существует: {dest}")
     archive = subprocess.check_output(["git", "-C", source, "archive", "HEAD:template"])
+    projects = dest.parent
     projects.mkdir(exist_ok=True)
     # mkdir claims the name exclusively. Build first so another launch never sees a partial template.
     with tempfile.TemporaryDirectory(dir=projects) as tmp:
@@ -34,10 +26,26 @@ try:
         subprocess.run(["git", "commit", "-qm", "Initialize project with documentation harness"], cwd=tmp, check=True)
         dest.mkdir()
         Path(tmp).rename(dest)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("name", help="Имя новой папки в ~/Work")
+    args = parser.parse_args()
+    if not re.fullmatch(r"[\w][\w. -]{0,79}", args.name) or args.name.endswith((" ", ".")):
+        parser.error("Имя должно начинаться с буквы, цифры или подчёркивания. Допустимы пробелы, точки и дефисы, длина — до 80 символов.")
+    dest = Path.home() / "Work" / args.name
+    init_project(Path(__file__).resolve().parent, dest)
+    orca = shutil.which("orca-ide") or str(Path.home() / ".local/bin/orca-ide")
     register = [orca, "repo", "add", "--environment", "local", "--path", str(dest)]
     result = subprocess.run(register, capture_output=True, text=True)
     if result.returncode:
         sys.exit(f"Проект создан в {dest}. Для регистрации в Orca: {shlex.join(register)}\n{result.stderr or result.stdout}")
     print(f"Проект {args.name} добавлен в Orca. {dest}")
-except (OSError, subprocess.CalledProcessError) as exc:
-    sys.exit(str(exc))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, subprocess.CalledProcessError) as exc:
+        sys.exit(str(exc))
