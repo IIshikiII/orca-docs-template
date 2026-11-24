@@ -7,3 +7,22 @@ Use the **+** next to the project to create a worktree. The first commit on main
 New projects use the committed contents of `template/`. After changing its Markdown files, regenerate its index in a standalone Git checkout of the template contents and commit the updated files here. Existing projects have independent histories.
 
 The local installation uses the `orca-new` and `docs` links in `~/.local/bin`, the Orca panel from `plugin/`, and the user-level `skills/orca-new` skill linked into `~/.agents/skills/`. On another Linux host, install Git, Python 3.13+, PyYAML, Orca and a signed-in Codex CLI. Each project's `bin/docs` works independently of the panel and terminal shortcuts.
+
+## Update projects from the harness worktree
+
+Develop the harness in its own Orca project, **orca-docs-template**. Commit changes to `template/` in the worktree you intend to distribute. Run these commands from the root of that worktree. Names resolve under `~/Work/Orca/` and `~/Work/`. An explicit path selects a checkout elsewhere or distinguishes projects with the same name.
+
+```bash
+./orca-update --plan my-app docs-harness-demo
+./orca-update my-app docs-harness-demo
+```
+
+The plan prints each target, its checked-out branch, and the changed template paths. It costs no model calls. The update uses the committed template version in the calling worktree. Changes to the panel, project launcher or other host tools stay on the host.
+
+Each new project records its installed template tree in `.orca-harness-version`. For older projects, the updater locates a matching template tree in their first-parent history. Existing application overviews belong to the project. The project regenerates its own index. An already-current project needs no model call. A matching legacy project only needs its version recorded.
+
+For each template delta, a read-only **GPT-6.2 Astra at high reasoning effort** examines the old and new template files and a disposable checkout of the project. It can accept upstream changes, retain a local equivalent, or write an adaptation that preserves project configuration. If the migration requires changes outside the listed files or a product decision, it stops with a reason. Astra's summary is stored in the update commit.
+
+Run updates against clean target branches. The updater prepares all commits in local disposable checkouts, runs the integrated `bin/docs index` and `bin/docs index --check` in a network-isolated Linux Bubblewrap sandbox, and checks the staged diff. These checks cover the documentation harness. A new hook or application integration may need its own behavioral test. After all preparations pass, each target fast-forwards locally to its update commit. No push is performed. If a target changes during final application, earlier successful targets keep their commits and a retry skips them. New worktrees inherit updates from their base branch; existing task branches receive them through the project's usual merge or rebase.
+
+The updater requires Git, the signed-in Codex CLI and Bubblewrap on the local Linux host. The sandbox uses Python and PyYAML installed under `/usr`.

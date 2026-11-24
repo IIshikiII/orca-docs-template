@@ -14,13 +14,15 @@ import tempfile
 def init_project(source, dest):
     if dest.exists() or dest.is_symlink():
         raise FileExistsError(f"Папка уже существует: {dest}")
-    archive = subprocess.check_output(["git", "-C", source, "archive", "HEAD:template"])
+    version = subprocess.check_output(["git", "-C", source, "rev-parse", "HEAD:template"], text=True).strip()
+    archive = subprocess.check_output(["git", "-C", source, "archive", version])
     projects = dest.parent
     projects.mkdir(parents=True, exist_ok=True)
     # mkdir claims the name exclusively. Build first so another launch never sees a partial template.
     with tempfile.TemporaryDirectory(dir=projects) as tmp:
         with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
             tar.extractall(tmp, filter="data")
+        (Path(tmp) / ".orca-harness-version").write_text(version + "\n")
         subprocess.run(["git", "init", "-q", "-b", "main"], cwd=tmp, check=True)
         subprocess.run(["git", "add", "-f", "--", "."], cwd=tmp, check=True)
         subprocess.run(["git", "commit", "-qm", "Initialize project with documentation harness"], cwd=tmp, check=True)
