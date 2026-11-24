@@ -1,5 +1,6 @@
 from contextlib import redirect_stdout
 from io import StringIO
+import json
 from pathlib import Path
 import runpy
 import subprocess
@@ -47,8 +48,21 @@ class Update(unittest.TestCase):
             for flags in ([], ["--check"]):
                 subprocess.run(["bin/docs", "index", *flags], cwd=project, check=True)
         with patch.dict(MAIN.__globals__, SOURCE=self.source, ask=reviewer or decide, validate=validate), \
-                patch.object(sys, "argv", ["orca-update", *map(str, args)]), redirect_stdout(StringIO()):
+                patch.object(sys, "argv", ["orca-update", *map(str, args)]), redirect_stdout(StringIO()) as output:
             MAIN()
+            return output.getvalue()
+
+    def test_inspect_and_pin(self):
+        first, second = self.projects
+        self.assertEqual(json.loads(self.invoke("--source-ref", "HEAD^", "--inspect", first))[0]["status"], "current")
+        (second / "draft").touch()
+        rows = json.loads(self.invoke("--inspect", first, second))
+        self.assertEqual([r["status"] for r in rows], ["update", "blocked"])
+        self.assertEqual(rows[0]["files"], ["new-hook"])
+        pinned = json.dumps({str(first): [rows[0]["branch"], rows[0]["head"]]})
+        git(first, "switch", "-qc", "other")
+        with self.assertRaisesRegex(ValueError, "Ветка или коммит"):
+            self.invoke("--expect", pinned, first, reviewer=lambda *_: self.fail("Unexpected model call"))
 
     def test_update_and_retry(self):
         (self.projects[0] / "docs/architecture/overview.md").write_text("# Store architecture\n")

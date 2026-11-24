@@ -248,20 +248,53 @@ def prepare(source, folder, p, new):
     return project, value(project, "rev-parse", "HEAD")
 
 
+def inspect_projects(names, history, new, after):
+    rows = []
+    for name in names:
+        try:
+            repo = target_path(name)
+            paths = value(repo, "ls-tree", "--name-only", "HEAD", "--", STAMP, "docs-map.yaml").splitlines()
+            if not paths:
+                continue
+            p = plan(SOURCE, repo, history, after)
+            status = "current" if p.old == new and p.stamped else "update" if p.changes else "stamp"
+            reason = ""
+            if status != "current":
+                try:
+                    clean(p)
+                except ValueError as exc:
+                    status, reason = "blocked", str(exc)
+            rows.append(dict(path=str(repo), branch=p.branch, head=p.head, status=status, files=p.changes, reason=reason))
+        except (ValueError, OSError) as exc:
+            rows.append(dict(path=str(name), branch="", head="", status="blocked", files=[], reason=str(exc)))
+    print(json.dumps(rows, ensure_ascii=False))
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--plan", action="store_true", help="show targets and changed paths without calling Astra")
+    cli.add_argument("--inspect", action="store_true", help="list candidate checkouts as JSON without model calls")
+    cli.add_argument("--source-ref", default="HEAD", help="use a specific committed version of this template")
+    cli.add_argument("--expect", type=json.loads, help=argparse.SUPPRESS)
     cli.add_argument("projects", nargs="+", help="project names in ~/Work/Orca or ~/Work, or explicit checkout paths")
     args = cli.parse_args()
-    rev = value(SOURCE, "rev-parse", "HEAD")
+    rev = value(SOURCE, "rev-parse", "--verify", "--end-of-options", args.source_ref + "^{commit}")
     new = value(SOURCE, "rev-parse", rev + ":template")
     after = tree_files(SOURCE, new)
     if STAMP in after:
         raise ValueError(f"{STAMP} зарезервирован для версии установленного шаблона")
     history = template_history(SOURCE, rev)
+    if args.inspect:
+        inspect_projects(args.projects, history, new, after)
+        return
     pending = []
-    for repo in dict.fromkeys(target_path(name) for name in args.projects):
+    repos = list(dict.fromkeys(target_path(name) for name in args.projects))
+    if args.expect is not None and (not isinstance(args.expect, dict) or set(args.expect) != {str(p) for p in repos}):
+        raise ValueError("Выбор проектов изменился. Обнови список в панели.")
+    for repo in repos:
         p = plan(SOURCE, repo, history, after)
+        if args.expect is not None and args.expect[str(repo)] != [p.branch, p.head]:
+            raise ValueError(f"Ветка или коммит изменились: {repo}. Обнови список в панели.")
         if p.old == new and p.stamped:
             print(f"{repo.name}: уже обновлён")
         else:
