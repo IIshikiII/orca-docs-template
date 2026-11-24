@@ -2,6 +2,7 @@
 """Create an independent local project from the committed template and register it in Orca."""
 import argparse
 import io
+import os
 from pathlib import Path
 import re
 import shlex
@@ -45,7 +46,10 @@ def main():
     subprocess.run(["git", "-C", source, "update-ref", f"refs/orca/releases/{version}", commit], check=True)
     orca = shutil.which("orca-ide") or str(Path.home() / ".local/bin/orca-ide")
     register = [orca, "repo", "add", "--environment", "local", "--path", str(dest)]
-    result = subprocess.run(register, capture_output=True, text=True)
+    # The Electron plugin worker runs as Node. The Orca CLI needs its normal entry point.
+    cli_env = os.environ.copy()
+    cli_env.pop("ELECTRON_RUN_AS_NODE", None)
+    result = subprocess.run(register, env=cli_env, capture_output=True, text=True)
     if result.returncode:
         sys.exit(f"Проект создан в {dest}. Для регистрации в Orca: {shlex.join(register)}\n{result.stderr or result.stdout}")
     print(f"Проект {args.name} добавлен в Orca. {dest}")
