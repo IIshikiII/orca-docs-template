@@ -1,34 +1,36 @@
-# Ревью документации
+# Reviewing project documentation
 
-Из терминала текущего worktree запусти `docs review`. Чтобы сверить все страницы реестра с кодом, запусти `docs review --all`. Добавь `--plan`, чтобы увидеть отобранные страницы, их грейды и модели без вызовов Codex и обновления реестра. Локальная команда проекта доступна как `bin/docs` из корня. Для реестра и плана нужны Git, Python 3.13+ и PyYAML. Для ревью нужен также Codex CLI со входом в аккаунт.
+In an Orca chat in this worktree, type `/`, select `docs-review`, add any options, and send the message. In the terminal, run `docs review`. Both use the same project command. Add `--plan` to preview the pages and models without calling a model or updating the index. Add `--all` to review every eligible page.
 
-## Отбор
+From the repository root, `bin/docs` also works without the global terminal shortcut. Indexing and planning require Git, Python 3.13+ and PyYAML. Reviews also require a signed-in Codex CLI.
 
-Реестр включает отслеживаемые и новые неигнорируемые файлы, которые существуют в текущем worktree и имеют расширение `.md`, `.markdown` или `.mdx`. Подмодули имеют собственное дерево Git. Команда `docs index` пересобирает реестр, а `docs index --check` проверяет, совпадает ли он с ожидаемым. Ревью без `--plan` обновляет реестр при необходимости. `DOCS_INDEX.md` генерируется скриптом и исключён из отбора на ревью. В одном worktree одновременно может выполняться только одна команда харнеса.
+## How pages are selected
 
-Обычный проход сравнивает текущее состояние на диске с общим предком `HEAD` и выбранной базы. В отбор также входят новые неотслеживаемые файлы, которые Git не игнорирует. Базовую ветку или коммит можно задать через `--base`. Если Orca сообщает базу связанного worktree, используется она. Иначе скрипт берёт ветку, на которую указывает `origin/HEAD`, или `main`, если этот указатель недоступен. На ветке `main` действует тот же отбор. Если общий предок совпадает с `HEAD`, учитываются только локальные незакоммиченные изменения и новые файлы. Если общий предок отстаёт от `HEAD`, отбор учитывает и изменения из локальных коммитов после него. Для уже завершённой задачи передай её исходный коммит через `--base` или выбери полный проход.
+The index lists tracked and new, unignored files with a case-insensitive `.md`, `.markdown` or `.mdx` extension that exist in the current worktree. Submodules have their own Git trees. Run `docs index` to rebuild the index and `docs index --check` to check for drift. A review refreshes the index before calling any models. The script generates `DOCS_INDEX.md` and excludes it from model review. Only one harness command can run in a worktree at a time.
 
-При изменении файла, отличного от Markdown, в отбор входят страницы его модуля и страницы, связанные с ним через `also_check_when` в `docs-map.yaml`. Корень модуля определяется ближайшей родительской папкой, совпавшей с шаблоном из `module_roots`. По умолчанию корневые файлы и папки `src/`, `lib/`, `test/`, `tests/` и `docs/` относятся к одному приложению, а для остальных путей модулем служит верхняя папка. Для страниц в центральной `docs/`, которые относятся к приложению в целом, связи с исходниками задаются явно. Страницы, изменённые напрямую, также попадают в обычный проход. Удаление исходника учитывается по прежнему пути, а перенос — по прежнему и новому. Отсутствие документа для модуля допустимо.
+The default review compares the current files on disk with the common ancestor of the task branch and its base. This includes new, unignored files. Set the base explicitly with `--base <branch-or-commit>`. Otherwise the script uses the base reported by Orca for a linked worktree, then the branch referenced by `origin/HEAD`, then `main`. If the common ancestor is the current commit, the selection covers local changes. An earlier ancestor also covers committed changes since that point. To revisit a completed task, pass its starting commit or run a full review.
 
-## Настройка по мере роста проекта
+When a non-Markdown file changes, the review selects its module's pages and external pages linked through `also_check_when` in `docs-map.yaml`. The nearest directory matching `module_roots` defines the module. By default, root files and the top-level `src/`, `lib/`, `test/`, `tests/` and `docs/` belong to the same application. Other paths fall back to their top-level directory. Central guides in `docs/` use explicit links to the code they describe. Directly changed pages are also selected. A deletion uses the former path and a move uses both paths. A module may have no documentation.
 
-В `docs-map.yaml` секция `reviewers` задаёт модель и уровень рассуждения для каждого грейда. Сначала применяется `default_grade`, затем побеждает последнее совпавшее правило из `grade_rules`. Грейд, явно заданный для страницы в `documents`, имеет приоритет. Грейд определяет модель и уровень рассуждения при ревью и исправлении страницы. Кодирующие агенты могут редактировать любые страницы. Главный агент может предложить грейды и межмодульные связи по мере появления кода.
+## Grades and links
 
-Например, когда в проекте появится руководство по входу, добавь его под существующий ключ `documents`.
+In `docs-map.yaml`, `reviewers` assigns a model and reasoning effort to each grade. New pages start with `default_grade`. The last matching `grade_rules` pattern wins, and an exact grade in `documents` overrides it. Grades select the reviewer for both the audit and the edit. Coding agents can edit any page. The project agent can propose grades and cross-module links as the code grows.
+
+For example, when a login guide is added, place this entry under the existing `documents` key.
 
 ```yaml
   docs/login.md:
     grade: high
-    purpose: "Как клиент входит и обновляет токен"
+    purpose: "How clients sign in and refresh tokens"
     also_check_when: ["services/auth/**"]
 ```
 
-Новые документы без индивидуальной записи попадают в реестр автоматически. Если перемещён файл с индивидуальной записью, поправь его путь в карте. Устаревший путь в `documents` приводит к ошибке при чтении карты.
+Every new page appears in the next index build, whether or not it has a map entry. When moving a page with an exact entry, update its path in the map. A stale path in `documents` stops the command.
 
-## Что получает ревьюер
+## What the reviewer sees
 
-Для каждой страницы скрипт собирает отдельный пакет с полным текстом страницы, её назначением, краткой картой приложения, сведениями о локальных ссылках и фрагментами текущих исходников и тестов. При проверке самой карты приложения пакет не дублирует её текст. В обычном проходе пакет также включает доступный Git diff страницы и связанных изменённых исходников. В режиме `--all` diff не передаётся. Новые неотслеживаемые файлы могут влиять на отбор и попадать в снимки исходников, хотя Git diff их ещё не показывает. При отборе фрагментов приоритет имеют связанные изменённые файлы, затем файлы, явно упомянутые в тексте страницы. Дополнительную цель можно передать через `--task "что изменилось"`.
+Each reviewer receives one complete page, its purpose, a short application overview, local link information, and excerpts from relevant source files and tests. The overview is included only once when it is itself under review. A normal review also includes the available Git diff for the page and related source changes. A full review uses current source without a diff. New files can affect selection and appear as source excerpts before Git can show their diff. Related changed files have priority, followed by files mentioned in the page. Add a task description with `--task "what changed"`.
 
-На исходники отводится до 30 000 байт суммарно и до 12 000 байт на файл. На diff отводится до 9 000 байт на страницу. Если документ превышает 140 000 байт, скрипт отклоняет его до вызова ревьюера. При нехватке доказательств результат — «Не проверен». Пакет с содержимым исходников передаётся сервису Codex с учётной записью пользователя.
+Each page gets up to 30,000 bytes of source excerpts, capped at 12,000 bytes per file, and up to 9,000 bytes of diffs. Pages over 140,000 bytes are reported as unchecked before a model call. Review inputs are sent to Codex through the user's account.
 
-Первый вызов оценивает весь документ. Если он уже верен, результат — «Актуален». Если нужны исправления, второй вызов получает также замечания аудита. Перед записью скрипт повторно собирает пакет и сверяет его с исходным. Если пакет совпадает, скрипт применяет предложенный текст к назначенному файлу и сообщает «Правка применена». Codex работает в отдельном временном каталоге в режиме чтения. Запись делает скрипт. Если документ или контекст исправления изменился во время проверки, модель недоступна или результат неоднозначен, команда сообщает «Не проверен» и возвращает ненулевой код. Правки отслеживаемых файлов видны в Git diff. По умолчанию одновременно работают до трёх ревьюеров. Параллелизм задаётся положительным числом через `--jobs`.
+The first call checks the whole page against its purpose, the code and the English documentation policy. If a correction is needed, a second call receives the findings and proposes the complete revised page. The script rebuilds the context and checks the original page before applying the result. Codex runs read-only in a temporary directory. The script writes the assigned page and reports the outcome in Russian. A review can finish with the page current, a correction applied, or the page unchecked. Insufficient evidence, changed inputs or an unavailable model produce an unchecked result and a nonzero exit code. Review edits to tracked files with Git diff. The default is three parallel reviewers. Set a positive `--jobs` value to change it.

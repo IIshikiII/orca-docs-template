@@ -1,3 +1,3 @@
-Обновляй документацию вместе с кодом, когда меняется описанное поведение.
-Ищи нужную страницу в [реестре](DOCS_INDEX.md). Краткая [карта приложения](docs/architecture/overview.md) поможет с межмодульными задачами.
-[Правила и команды ревью](docs/maintenance/documentation.md) открывай при работе с самим харнесом. Команду актуализации запускает пользователь.
+Write all project documentation in English, including AGENTS.md. Use English for working notes and agent handoffs. Address the user in Russian, including questions and final answers.
+Update documentation when the behavior it describes changes. Use the [documentation index](DOCS_INDEX.md) to find a page and the [application overview](docs/architecture/overview.md) for cross-module tasks.
+The user starts documentation reviews manually. Consult the [review guide](docs/maintenance/documentation.md) when working on the harness.

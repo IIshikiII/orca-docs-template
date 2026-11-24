@@ -1,3 +1,3 @@
-# Карта приложения
+# Application overview
 
-Проект создан из шаблона. Здесь появятся назначение приложения, границы основных модулей и пути к их исходникам по мере реализации.
+This project starts from the documentation harness template. As the application takes shape, record its purpose, the responsibilities of its modules, and the paths to their implementations here.

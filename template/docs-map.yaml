@@ -5,7 +5,7 @@ reviewers:
   critical: {model: gpt-6.2-astra, effort: high}
 
 module_roots: ["services/*", "packages/*", "apps/*", "modules/*", "libs/*"]
-# Последнее совпавшее правило папки задаёт грейд. Точный путь в documents имеет приоритет.
+# The last matching rule wins. An exact entry in documents overrides the rule.
 grade_rules:
   "docs/api/**": high
   "docs/architecture/**": critical
@@ -13,8 +13,8 @@ grade_rules:
 
 documents:
   docs/architecture/overview.md:
-    purpose: "Назначение приложения, реализованные модули и их границы"
+    purpose: "Application purpose, implemented modules and their boundaries"
   docs/maintenance/documentation.md:
     grade: high
-    purpose: "Как использовать и настраивать документационный харнес"
+    purpose: "How to use and configure the documentation harness"
     also_check_when: ["tools/docs/**", "bin/docs", "docs-map.yaml"]
