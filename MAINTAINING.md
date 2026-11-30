@@ -2,7 +2,7 @@
 
 New projects use the committed contents of `template/`. After changing its Markdown files, regenerate its index in a standalone Git checkout of the template contents and commit the updated files here. Existing projects have independent histories.
 
-The separate [Context Report plugin specification](context-report/SPEC.md) defines its data model, Orca interface and required functional and visual checks in `docs-harness-demo`.
+The separate [Context Report plugin](context-report/README.md) follows its [specification](context-report/SPEC.md). Its [desktop acceptance record](tests/context-report-evidence/ACCEPTANCE.md) documents functional and visual checks in `docs-harness-demo`.
 
 ## Check a change
 
@@ -12,6 +12,9 @@ Run these checks from the repository root with a configured Git identity. The Py
 python3 -B -m unittest discover -s tests
 node --test tests/rollout.test.mjs
 orca-ide plugin test plugin
+orca-ide plugin validate context-report --json
+orca-ide plugin check context-report --json
+orca-ide plugin test context-report --json
 ```
 
 ## Update projects from the harness worktree

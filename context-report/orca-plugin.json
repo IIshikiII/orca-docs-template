@@ -1,0 +1,26 @@
+{
+  "manifestVersion": 2,
+  "id": "context-report",
+  "name": "Контекст агентов",
+  "description": "Расход токенов и состав контекста по проекту, сессиям и запросам.",
+  "version": "1.0.0",
+  "license": "MIT",
+  "engines": { "orca": ">=1.4.284" },
+  "pluginApi": 1,
+  "execution": "trusted-worker",
+  "main": "worker.mjs",
+  "capabilities": [
+    { "kind": "workspace:read" },
+    { "kind": "workspace:write" },
+    { "kind": "agent:read" },
+    { "kind": "history:read" }
+  ],
+  "contributes": {
+    "panels": [{ "id": "summary", "title": "Контекст агентов", "icon": "layers", "entry": "ui/summary.html", "ui": "html" }],
+    "customEditors": [{ "id": "report", "title": "Контекст агентов", "extensions": [".orca-context"], "entry": "ui/report.html", "contentKind": "text", "priority": "default" }],
+    "commands": [{ "id": "report.open", "title": "Открыть отчёт о контексте агентов", "when": "workspace" }],
+    "statusBarItems": [{ "id": "collector", "icon": "layers", "text": "", "tooltip": "Контекст агентов", "command": "report.open" }],
+    "events": [{ "on": "workspace.changed" }, { "on": "workspace.created" }, { "on": "workspace.removed" }, { "on": "agent.status.changed" }],
+    "hooks": [{ "event": "agent.tool.after", "onError": "pass" }]
+  }
+}

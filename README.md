@@ -48,6 +48,10 @@ Keep the clone in that location. The panel requires Orca 1.4.248+ and expects th
 
 From the harness clone, run `./orca-update --plan my-app` to see the committed template changes for that project. To apply them, use `./orca-update my-app` on a clean target branch. Application uses Codex and Linux Bubblewrap. The panel provides the same workflow with per-project progress. See the [maintainer guide](MAINTAINING.md) for version tracking, validation, and recovery after a partial rollout.
 
+## Agent context reports
+
+The independent [Context Report plugin](context-report/README.md) shows local agent token consumption and per-call context inside Orca. Open **Контекст агентов** in the right sidebar to inspect a project.
+
 ## License
 
 [MIT](LICENSE). Generated projects carry the harness notice in `LICENSE.orca-docs-template`.
