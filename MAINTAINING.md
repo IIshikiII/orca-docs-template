@@ -2,6 +2,8 @@
 
 New projects use the committed contents of `template/`. After changing its Markdown files, regenerate its index in a standalone Git checkout of the template contents and commit the updated files here. Existing projects have independent histories.
 
+The separate [Context Report plugin specification](context-report/SPEC.md) defines its data model, Orca interface and required functional and visual checks in `docs-harness-demo`.
+
 ## Check a change
 
 Run these checks from the repository root with a configured Git identity. The Python tests exercise the project tools in disposable repositories. The Node and Orca tests cover the rollout worker and panels.
