@@ -2,7 +2,7 @@ import { open, stat } from 'node:fs/promises';
 import { decode, digest, fieldValue, renderValue } from './decode.mjs';
 
 const BLOCK = 192 * 1024, MAX_RECORD = 8 * 1024 * 1024, MAX_LINES = 128, PROBE = 96;
-const decoderVersion = provider => provider === 'copilot' ? 4 : 3;
+const decoderVersion = provider => ({copilot:6,codex:4,claude:4,kimi:5})[provider] ?? 3;
 export const fileId = s => [s.dev,s.ino,s.birthtimeMs].join(':');
 export async function chunk(fd, start, length) {
   const buffer = Buffer.allocUnsafe(length);
@@ -106,6 +106,9 @@ export function jsonReader(hookDir) {
         const generation = upgraded && prior.fileId === physical && prior.offset <= st.size ? prior.generation
           : physical + (prior?.fileId === physical ? '/' + st.mtimeMs : '');
         cp = {offset:0,line:0,state:{},fileId:physical,decoderVersion:decoderVersion(source.provider),generation};
+        if (upgraded && generation === prior.generation && ['codex','claude','kimi'].includes(source.provider)) {
+          cp.state.reconcileThrough = prior.offset;
+        }
       } else {
         cp = {...cp,state:structuredClone(cp.state || {})};
       }
@@ -117,7 +120,8 @@ export function jsonReader(hookDir) {
           const m = streamMarkers[markerIndex++];
           // If the journal already ended with the command marker, use the
           // same source-specific event ID; the ledger handles replay.
-          if (cp.state.lastClearEnd !== m.offset) events.push({type:'clear',id:'clear:at:' + m.offset,at:m.at});
+          if (cp.state.lastClearEnd !== m.offset) events.push({type:'clear',id:'clear:at:' + m.offset,at:m.at,
+            opensSession:!cp.state.claudeHasWork});
           cp.lastHook = m.offset; delete cp.state.turn; delete cp.state.pending; delete cp.state.tools;
         }
       };
@@ -167,6 +171,7 @@ export function jsonReader(hookDir) {
         const proof = await chunk(fd,cp.offset-length,length); bytesRead+=proof.length;
         cp.probe = digest(proof);
       }
+      if (cp.offset >= cp.state.reconcileThrough) delete cp.state.reconcileThrough;
       cp.seenSize = st.size;
       cp.more = (cp.scanned ?? cp.offset) < st.size && (pos < st.size || (records >= MAX_LINES && buf.includes(10)));
       return {events,checkpoint:cp,bytesRead,skipped,more:cp.more,available:true};
@@ -177,7 +182,7 @@ export function jsonReader(hookDir) {
 
 export async function readJsonBody(loc, page = {}) {
   const unavailable = {available:false,text:'',nextOffset:null};
-  if (!loc || !Array.isArray(loc.field) || !Number.isSafeInteger(loc.length) || loc.length<0 || loc.length>MAX_RECORD ||
+  if (!loc || loc.opaque || !Array.isArray(loc.field) || !Number.isSafeInteger(loc.length) || loc.length<0 || loc.length>MAX_RECORD ||
     !Number.isSafeInteger(loc.offset) || loc.offset<0 || typeof loc.generation!=='string') return unavailable;
   let fd;
   try {
@@ -186,7 +191,14 @@ export async function readJsonBody(loc, page = {}) {
     if (fileId(st) !== loc.generation.split('/')[0] || loc.offset+loc.length>st.size) return unavailable;
     const bytes = await chunk(fd,loc.offset,loc.length);
     if (digest(bytes)!==loc.hash) return unavailable;
-    return pageText(renderValue(fieldValue(JSON.parse(bytes.toString('utf8')),loc.field),loc.format), page);
+    let value = renderValue(fieldValue(JSON.parse(bytes.toString('utf8')),loc.field),loc.format);
+    if (loc.range) {
+      const [start,end] = loc.range;
+      if (typeof value !== 'string' || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) ||
+          start < 0 || end < start || end > value.length) return unavailable;
+      value = value.slice(start,end);
+    }
+    return pageText(value, page);
   } catch { return unavailable; }
   finally { await fd?.close(); }
 }

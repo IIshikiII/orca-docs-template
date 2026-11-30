@@ -5,6 +5,8 @@ import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {ensureLauncher,launcherPath,resolveProject} from '../src/workspace.mjs'
 import {Collector} from '../src/collector.mjs'
+import {ReportIndex} from '../src/index.mjs'
+import {nativeKey} from '../src/provider-identity.mjs'
 import {NativeJournal} from '../src/native.mjs'
 import {DatabaseSync} from 'node:sqlite'
 
@@ -52,14 +54,44 @@ test('native clear is taken from a completed structured event and uses the prece
   stmt.run(2,JSON.stringify({body:{text:'Example /clear'}}),0,null,'message',null)
   stmt.run(3,JSON.stringify({body:{contextClear:{operationId:'finished',clearedAt:8}}}),1,null,'status',null)
   stmt.run(4,'{}',0,'second','message',null)
+  stmt.run(5,'{}',0,null,'turn','turn-2')
   db.close()
   const native = new NativeJournal(dbpath)
   const rows = native.snapshot([{id:'w'}])
   assert.equal(rows.length,2)
   assert.deepEqual(rows[0].events,[{type:'clear',id:'finished',at:8,nextNativeId:'second'}])
   assert.equal(rows[1].events.length,0)
+  assert.deepEqual(native.turns(rows[0]).map(t=>t.id),['turn-1'])
+  assert.deepEqual(native.turns(rows[1]).map(t=>t.id),['turn-2'])
   assert.equal(native.snapshot([{id:'unrelated'}]).length,0)
   native.reset()
+})
+
+test('an idle outgoing journal receives a late successor ID even after its last byte',async t=>{
+  const index=new ReportIndex(':memory:')
+  const workspace={id:'w',projectId:'p',name:'Demo'}, source={key:'journal',path:'/fixed',
+    nativeId:'old',workspaceId:'w',provider:'codex'}
+  const scope={...source,projectId:'p'}
+  const clear={type:'clear',id:'executed',at:2}
+  const cp={...source,generation:'same-file',offset:666,nativeBoundaries:'executed|'}
+  index.ingest(scope,[{type:'usage',id:'paid',callId:'paid',at:1,input:8,output:2},clear],cp)
+  const providers={async readBatch(s,prior){return {events:[],checkpoint:prior,bytesRead:0,available:true}}}
+  const collector=new Collector({index,providers,native:{reset(){}},notify(){}})
+  t.after(()=>{collector.close();index.close()})
+  collector.scope={id:'p',workspace,workspaces:[workspace]}
+  collector.sources.set(source.key,source)
+  collector.available.add(source.key)
+  collector.hints.set(nativeKey('codex','old'),{...scope,hostSessionId:'host',sequence:3,epoch:1,
+    events:[{...clear,nextNativeId:'new'}]})
+  collector.nativeOnly()
+  assert.equal(collector.queue.has(source.key),true)
+  await collector.drain()
+  const sessions=index.report('p').sessions
+  assert.deepEqual(sessions.map(s=>[s.nativeId,s.afterClear]).sort(),[['new',true],['old',false]])
+  assert.equal(index.checkpoint('p',source.key).offset,666)
+  assert.equal(collector.stats.bytesRead,0)
+  collector.nativeOnly()
+  assert.equal(collector.queue.size,0)
 })
 
 test('a project switch retires a pending read and late rows cannot enter either project', async t => {

@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { createProviders } from '../src/providers.mjs';
+import { ReportIndex } from '../src/index.mjs';
 import { measure } from '../src/providers/tokens.mjs';
 
 const iso='2026-11-30T10:20:30Z';
@@ -39,6 +40,72 @@ const msg=(role,text)=>codex('response_item',{type:'message',role,content:[{type
 const u=(input,output,cache=0)=>({input_tokens:input,cached_input_tokens:cache,output_tokens:output,total_tokens:input+output});
 const measured=(id,usage,cumulative)=>codex('token_usage_record',{thread_id:'demo',turn_id:'t',response_id:id,usage,thread_token_usage:cumulative});
 const oldUsage=(last,total)=>codex('event_msg',{type:'token_count',info:{last_token_usage:last,total_token_usage:total}});
+
+test('Codex separates compaction receipts, UI window readings and an opaque retained summary',async t=>{
+  const {cwd,make,p,opts}=await fixture(t);
+  const receipt=measured('compression',u(70,3),u(170,8));
+  const compact=codex('compacted',{window_id:'second-window',compaction_response_id:'compression',
+    latest_token_usage_record:receipt.payload,message:'',
+    replacement_history:[{type:'compaction',encrypted_content:'opaque-provider-blob'}]});
+  await make('demo',cwd,[codex('event_msg',{type:'task_started',turn_id:'t'}),
+    codex('event_msg',{type:'item_completed',turn_id:'t',item:{type:'UserMessage'}}),
+    measured('r1',u(100,5),u(100,5)),oldUsage(u(100,5),u(100,5)),receipt,compact,
+    oldUsage({...u(0,0),total_tokens:54},u(100,5)),
+    measured('r2',u(41,4),u(211,12)),oldUsage(u(41,4),u(141,9))]);
+  const [s]=await Array.fromAsync(p.discover(opts)), {events,cp}=await gather(p,s);
+  assert.deepEqual(where(events,'usage').map(e=>e.callId),['r1','compression','r2']);
+  const fresh=new ReportIndex(':memory:'), upgraded=new ReportIndex(':memory:');
+  t.after(()=>{fresh.close();upgraded.close()});
+  const scope={...s,projectId:'demo'};
+  fresh.ingest(scope,events);
+  const r=fresh.report('demo');
+  assert.equal(r.selectedSession.turns.length,1);
+  assert.deepEqual(r.selectedSession.stages.map(g=>[g.kind,g.totals.total,g.before]),[['initial',178,null],['automatic',45,70]]);
+  const summary=events.find(e=>e.origin==='summary');
+  assert.equal(summary.size,null);
+  assert.equal((await p.readBody(summary.locator)).available,false);
+  assert.ok(!JSON.stringify(cp).includes('opaque-provider-blob'));
+
+  // v3 stored a zero-token placeholder, a UI window counter and a repeated
+  // last-response counter. Exercise replay using the real versioned checkpoint.
+  const replay=(await gather(p,s,{...cp,decoderVersion:3})).events;
+  const erroneous=[54,45];
+  for (const e of replay) {
+    if (e.type==='decoderRepair') upgraded.ingest(scope,[{type:'usage',id:e.legacyCallId,callId:e.legacyCallId,
+      at:e.at,total:erroneous.shift(),input:0,output:0}]);
+    else if (e.type==='compact') upgraded.ingest(scope,[{...e,automatic:false,before:undefined}]);
+    else if (e.origin==='summary') upgraded.ingest(scope,[{...e,size:0,basis:'coarse',locator:{...e.locator,opaque:false}}]);
+    else upgraded.ingest(scope,[e]);
+  }
+  assert.equal(erroneous.length,0);
+  assert.equal(upgraded.report('demo').totals.total,322);
+  upgraded.ingest(scope,replay);
+  upgraded.ingest(scope,replay);
+  assert.deepEqual(upgraded.report('demo').selectedSession.stages,r.selectedSession.stages);
+  assert.equal(upgraded.report('demo').totals.total,223);
+  assert.equal(upgraded.one("SELECT size FROM items WHERE origin='summary'").size,null);
+});
+
+test('Claude changed-ID clear opens its successor once and a later same-ID clear splits it',async t=>{
+  const {home,cwd,p,opts}=await fixture(t);
+  const dir=join(home,'.claude','projects',cwd.replace(/[^a-zA-Z0-9-]/g,'-'));
+  await mkdir(dir,{recursive:true});
+  const add=(type,data)=>({type,cwd,sessionId:'successor',timestamp:iso,...data});
+  const user=(id,text,rest={})=>add('user',{uuid:id,message:{role:'user',content:text},...rest});
+  const command=id=>add('system',{uuid:id,subtype:'local_command',commandRun:{command:'clear',args:''}});
+  const answer=id=>add('assistant',{uuid:'a'+id,message:{id,role:'assistant',content:[{type:'text',text:'ok'}],
+    usage:{input_tokens:8,output_tokens:2}}});
+  const path=join(dir,'successor.jsonl');
+  await writeFile(path,asLines([user('local','command display',{rowSource:'local'}),command('clear1'),
+    user('a','A quoted /clear'),answer('r1'),command('clear2'),user('b','next'),answer('r2')]));
+  const [s]=await Array.fromAsync(p.discover(opts)), initial=await gather(p,s);
+  assert.deepEqual(where(initial.events,'clear').map(e=>e.opensSession),[true,false]);
+  assert.deepEqual(where(initial.events,'turn').map(e=>e.turnId),['a','b']);
+  const index=new ReportIndex(':memory:');t.after(()=>index.close());
+  const scope={...s,projectId:'demo'};
+  index.ingest(scope,initial.events);index.ingest(scope,initial.events);
+  assert.deepEqual(index.report('demo').sessions.map(s=>[s.afterClear,s.totals.total]),[[true,10],[true,10]]);
+});
 
 test('discovery binds exact working directories, genuine launches and changed projects',async t=>{
   const {cwd,other,make,p,opts}=await fixture(t);
@@ -188,6 +255,12 @@ test('OpenCode v2 keeps the SQLite type column, inline user text, disjoint reaso
   db.close();
   const hint={provider:'opencode2',nativeId:'v2',workspaceId:'workspace'};
   const [s]=await Array.fromAsync(p.discover({...opts,sessions:[hint]}));assert.equal(s.provider,'opencode2');
+  const history={...hint,surface:'history'}, launched={...hint,provider:'opencode',surface:'terminal'};
+  for (const hints of [[history,launched],[launched,history]]) {
+    const [bound]=await Array.fromAsync(p.discover({...opts,sessions:hints}));
+    assert.equal(bound.provider,'opencode');
+    assert.equal(bound.key,s.key);
+  }
   const {events,cp}=await gather(p,s);
   assert.equal(where(events,'lifetime')[0].total,49);
   const call=where(events,'usage')[0];assert.equal(call.input,42);assert.equal(call.output,7);assert.equal(call.reasoning,3);

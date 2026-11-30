@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 
-export const schemaVersion = 5
+export const schemaVersion = 8
 export const basisRank = { unknown: 0, coarse: 1, tokenizer: 2, measured: 3 }
 export const origins = new Set(['system', 'instructions', 'file', 'tools', 'user', 'assistant',
   'reasoning', 'command', 'external', 'summary', 'unknown'])
@@ -58,6 +58,22 @@ export function addItem(b, row, weight = 1) {
   return b
 }
 
+// A provider may store its instructions separately from conversational history.
+// Calls share both prefixes, while each breakdown remains independently updatable.
+export function compositionBreakdown(row) {
+  const base = decode(row.breakdown)
+  if (!row.supplementBreakdown) return base
+  const supplement = decode(row.supplementBreakdown)
+  for (const field of ['known','unknown','measured','tokenizer','coarse','size']) base[field] += supplement[field]
+  base.grades ??= {}
+  for (const [origin,size] of Object.entries(supplement.counts)) {
+    base.counts[origin] = (base.counts[origin] ?? 0) + size
+    const grades = base.grades[origin] ??= {measured:0,tokenizer:0,coarse:0,unknown:0}
+    for (const [basis,count] of Object.entries(supplement.grades[origin])) grades[basis] += count
+  }
+  return base
+}
+
 export const memberSchema = `CREATE TABLE members(grp TEXT NOT NULL, pos INTEGER NOT NULL,
   item TEXT NOT NULL, at INTEGER, PRIMARY KEY(grp,pos)) WITHOUT ROWID;
   CREATE INDEX itemGroups ON members(item,grp,pos);`
@@ -66,6 +82,10 @@ export const boundarySchema = `CREATE TABLE boundaries(stream TEXT NOT NULL, ope
   PRIMARY KEY(stream,operation)) WITHOUT ROWID;`
 const fragmentSchema = `CREATE TABLE history_parts(call TEXT NOT NULL,part TEXT NOT NULL,total INTEGER NOT NULL,
   PRIMARY KEY(call,part)) WITHOUT ROWID;`
+const supplementSchema = `CREATE TABLE call_context(call TEXT PRIMARY KEY,grp TEXT NOT NULL) WITHOUT ROWID;
+  CREATE INDEX contextGroup ON call_context(grp,call);`
+export const migrateFromSix = `ALTER TABLE streams ADD COLUMN agentKind TEXT;
+  ${supplementSchema}`
 export const migrateFromThree = `ALTER TABLE streams ADD COLUMN broadSource TEXT DEFAULT 'history';
   ${fragmentSchema}`
 // Older projections could improve token counts but left an early generic command
@@ -74,6 +94,8 @@ export const migrateFromFour = `UPDATE sources SET checkpoint=json_remove(checkp
   WHERE json_extract(checkpoint,'$.source.provider')='codex' AND stream IN
   (SELECT DISTINCT i.stream FROM items i JOIN streams n ON n.id=i.stream
    WHERE n.provider='codex' AND i.origin IN ('command','unknown'));`
+export const migrateFromFive = `ALTER TABLE sessions ADD COLUMN afterClear INTEGER NOT NULL DEFAULT 0;
+  UPDATE sessions SET afterClear=1 WHERE ordinal>1 OR id IN (SELECT successor FROM boundaries);`
 export const migrateFromOne = `ALTER TABLE members RENAME TO members_v1;
   DROP INDEX itemGroups;
   ${memberSchema}
@@ -97,11 +119,11 @@ export const schema = `
     id TEXT PRIMARY KEY, project TEXT NOT NULL, host TEXT, workspace TEXT NOT NULL, workspaceName TEXT,
     provider TEXT NOT NULL, native TEXT NOT NULL, surface TEXT, born INTEGER, updated INTEGER,
     sid TEXT, stage TEXT, turn TEXT, grp TEXT, broad INTEGER, broadAt INTEGER, inclusive INTEGER DEFAULT 0,
-    cumulative TEXT, inferred INTEGER NOT NULL DEFAULT 0, broadSource TEXT DEFAULT 'history', UNIQUE(project,provider,native)
+    cumulative TEXT, inferred INTEGER NOT NULL DEFAULT 0, broadSource TEXT DEFAULT 'history', agentKind TEXT, UNIQUE(project,provider,native)
   );
   CREATE TABLE sessions(
     id TEXT PRIMARY KEY, stream TEXT NOT NULL, ordinal INTEGER NOT NULL, born INTEGER, updated INTEGER,
-    ended INTEGER, UNIQUE(stream,ordinal)
+    ended INTEGER, afterClear INTEGER NOT NULL DEFAULT 0, UNIQUE(stream,ordinal)
   );
   CREATE TABLE stages(
     id TEXT PRIMARY KEY, sid TEXT NOT NULL, ordinal INTEGER NOT NULL, kind TEXT NOT NULL, at INTEGER,
@@ -120,6 +142,7 @@ export const schema = `
   ${memberSchema}
   ${boundarySchema}
   ${fragmentSchema}
+  ${supplementSchema}
   CREATE TABLE calls(
     id TEXT PRIMARY KEY, project TEXT NOT NULL, stream TEXT NOT NULL, sid TEXT NOT NULL, stage TEXT NOT NULL,
     turn TEXT NOT NULL, started INTEGER, at INTEGER, grp TEXT NOT NULL, cutoff INTEGER NOT NULL,

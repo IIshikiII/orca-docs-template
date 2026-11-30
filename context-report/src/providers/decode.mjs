@@ -65,11 +65,12 @@ export function decode(record, loc, source, state) {
   const model = state.model;
   function item(field, origin, opts = {}) {
     const v = fieldValue(record, field);
-    const text = renderValue(v, opts.format);
+    const text = opts.opaque ? undefined : renderValue(v, opts.format);
     const id = opts.itemId || rootId + ':' + field.join('.');
     const size = measure(text, state.model, opts.measured);
     emit('item', id, { itemId: id, origin, ...size, source: opts.source, operation: opts.operation,
-      detached: opts.detached, locator: text === undefined ? undefined : { ...loc, field, format: opts.format } });
+      detached: opts.detached, locator: opts.opaque ? {...loc,field,opaque:true} :
+        text === undefined ? undefined : { ...loc, field, format: opts.format } });
     return id;
   }
   function start(callId) {
@@ -132,8 +133,19 @@ export function decode(record, loc, source, state) {
   function boundary(type, id, fields = {}) {
     finish();
     emit(type, type + ':' + id, fields);
-    if (type === 'clear') { delete state.turn; delete state.lastCumulative; }
+    if (type === 'clear') {
+      for (const k of ['turn','lastCumulative','lastSpecific','lastAdjusted','compactCost','lastCompact','submittedTurn','afterCompact']) delete state[k];
+    }
     delete state.tools;
+  }
+  function codexResponse(p) {
+    usage(identity(p.response_id) || state.pending || rootId, p.usage, { turnId: identity(p.turn_id) });
+    state.lastResponse = identity(p.response_id);
+    state.lastCumulative = p.thread_token_usage ? usageSignature(p.thread_token_usage) : null;
+    state.lastSpecific = p.usage ? usageSignature(p.usage) : null;
+    state.lastAdjusted = p.thread_token_usage && state.compactCost ?
+      adjustedSignature(p.thread_token_usage,state.compactCost) : null;
+    delete state.afterCompact;
   }
   function codexItem(q, field) {
     if (!q || typeof q !== 'object') return;
@@ -183,25 +195,55 @@ export function decode(record, loc, source, state) {
       codexItem(p, ['payload']);
     } else if (record.type === 'token_usage_record' && (p.thread_id === source.nativeId || (!p.thread_id && !state.foreignHistory))) {
       state.foreignHistory = false;
-      usage(identity(p.response_id) || state.pending || rootId, p.usage, { turnId: identity(p.turn_id) });
-      state.lastCumulative = p.thread_token_usage ? usageSignature(p.thread_token_usage) : null;
-      state.lastSpecific = p.usage ? usageSignature(p.usage) : null;
+      codexResponse(p);
     } else if (record.type === 'compacted') {
-      boundary('compact', identity(p.window_id || p.compaction_response_id) || rootId, { before: count(p.before_tokens), after: count(p.after_tokens), automatic: p.automatic === true || p.trigger === 'auto' });
-      if (Array.isArray(p.replacement_history)) p.replacement_history.forEach((q,i) => codexItem(q, ['payload','replacement_history',i]));
-      if (typeof p.message === 'string' && !p.replacement_history?.some(q => q.content?.some?.(c => c.text === p.message))) item(['payload','message'], 'summary', { operation: 'compact' });
+      const usageRecord = p.latest_token_usage_record;
+      if (usageRecord?.thread_id ? usageRecord.thread_id !== source.nativeId : state.foreignHistory) return [];
+      const compression = usageRecord?.response_id && usageRecord.response_id === p.compaction_response_id ? usageRecord : null;
+      if (compression && state.lastResponse !== compression.response_id) codexResponse(compression);
+      if (compression?.usage && compression.response_id !== state.lastCompact) {
+        state.lastCompact = compression.response_id;
+        state.compactCost ||= {};
+        const cost = normalizeUsage(compression.usage,false,true);
+        for (const k of usageFields) if (cost[k] != null) state.compactCost[k] = (state.compactCost[k] || 0) + cost[k];
+      }
+      // An automatic in-turn compaction carries the same turn ID as the
+      // provider's submitted UserMessage. A manual /compact runs in its own turn.
+      const automatic = p.automatic === true || p.trigger === 'auto' ||
+        (p.automatic == null && p.trigger == null && compression?.turn_id && compression.turn_id === state.submittedTurn);
+      boundary('compact', identity(p.window_id || p.compaction_response_id) || rootId, {
+        before:count(p.before_tokens) ?? count(compression?.usage?.input_tokens),
+        after: count(p.after_tokens), automatic:!!automatic });
+      state.afterCompact = true;
+      const replacement = Array.isArray(p.replacement_history) ? p.replacement_history : [];
+      const encrypted = replacement.findLastIndex(q => q?.type === 'compaction' && q.encrypted_content);
+      replacement.forEach((q,i) => {
+        if (q?.type !== 'compaction') return codexItem(q,['payload','replacement_history',i]);
+        if (typeof q.summary === 'string') return item(['payload','replacement_history',i,'summary'],'summary',{operation:'compact'});
+        // Current rollouts leave message empty and retain an encrypted summary.
+        // Keep its position and provenance. Ciphertext has no observable token size.
+        const field = i === encrypted && !p.message ? ['payload','message'] : ['payload','replacement_history',i];
+        item(field,'summary',{operation:'compact',opaque:true,measured:count(q.token_count)});
+      });
+      if (typeof p.message === 'string' && (p.message || encrypted < 0) &&
+        !replacement.some(q => q?.summary === p.message || q?.content?.some?.(c => c.text === p.message))) {
+        item(['payload','message'], 'summary', { operation:'compact' });
+      }
     } else if (record.type === 'event_msg') {
       if (p.thread_id && p.thread_id !== source.nativeId) return [];
       if (p.thread_id === source.nativeId || (state.parent && p.type === 'task_started' && p.turn_attribution?.parent_turn_id)) state.foreignHistory = false;
       if (state.foreignHistory) return [];
       if (p.type === 'task_started') {
+        delete state.submittedTurn;
         turn(p.turn_id || rootId, {task:taskId(p.turn_attribution?.task_id ?? p.task?.id)});
         if (state.parent && !state.parentTurn && identity(p.turn_attribution?.parent_turn_id)) {
           state.parentTurn = p.turn_attribution.parent_turn_id;
           emit('lineage','parent-turn:' + state.parentTurn,{parentNativeId:state.parent,parentTurnId:state.parentTurn});
         }
       }
-      else if (p.type === 'task_complete' || p.type === 'turn_aborted') { finish(); emit('end', rootId, { turnId: state.turn }); }
+      else if (p.type === 'item_completed' && p.item?.type === 'UserMessage' && identity(p.turn_id)) {
+        state.submittedTurn = p.turn_id;
+      } else if (p.type === 'task_complete' || p.type === 'turn_aborted') { finish(); emit('end', rootId, { turnId: state.turn }); }
       else if (p.type === 'context_cleared' || (p.type === 'command_completed' && p.command === '/clear' && p.success === true)) {
         boundary('clear', identity(p.id) || rootId, { nextNativeId: identity(p.new_thread_id) });
       } else if (p.type === 'collab_agent_spawn_end' && p.status !== 'failed' && identity(p.new_agent_thread_id)) {
@@ -211,9 +253,17 @@ export function decode(record, loc, source, state) {
       } else if (p.type === 'token_count' && p.info && !state.foreignHistory) {
         const cumulative = p.info.total_token_usage, last = p.info.last_token_usage;
         const signature = cumulative ? usageSignature(cumulative) : null;
-        const duplicate = signature && state.lastCumulative ? signature === state.lastCumulative
-          : !state.pending && state.lastSpecific && last && usageSignature(last) === state.lastSpecific;
-        if (duplicate) {
+        const sameTotal = signature && signature === state.lastCumulative;
+        const sameResponse = !state.pending && state.lastSpecific && last && usageSignature(last) === state.lastSpecific &&
+          (!signature || !state.lastCumulative || signature === state.lastAdjusted);
+        // The first post-compaction UI counter may carry a window-size estimate
+        // as total with zero usage fields. Later UI totals may omit the cost of
+        // compaction even though an exact per-response receipt includes it.
+        const windowReading = state.afterCompact && !state.pending && last?.input_tokens === 0 &&
+          last.output_tokens === 0 && last.total_tokens > 0;
+        if (sameTotal || sameResponse || windowReading) {
+          if (!sameTotal && loc.offset < state.reconcileThrough) emit('decoderRepair','counter:' + rootId,
+            {legacyCallId:'legacy:' + (signature || rootId)});
           state.lastCumulative = signature; delete state.lastSpecific;
         } else if (last) {
           usage(state.pending || 'legacy:' + (signature || rootId), last); state.lastCumulative = signature;
@@ -228,8 +278,9 @@ export function decode(record, loc, source, state) {
     const m = record.message || {};
     if (record.type === 'system' && record.subtype === 'compact_boundary') {
       boundary('compact', identity(record.uuid) || rootId, { before: count(record.compactMetadata?.preTokens), after: count(record.compactMetadata?.postTokens), automatic:record.compactMetadata?.trigger === 'auto' });
-    } else if (record.type === 'system' && record.subtype === 'local_command' && /^\/?clear$/.test(record.commandRun || '')) {
-      boundary('clear', 'at:' + loc.offset);
+    } else if (record.type === 'system' && record.subtype === 'local_command' &&
+      ['clear','/clear'].includes(record.commandRun?.command ?? record.commandRun)) {
+      boundary('clear', 'at:' + loc.offset, {opensSession:!state.claudeHasWork});
     } else if (record.type === 'api-request-shape' && record.shapeHash && record.shape) {
       const ids = parts(['shape','system'], 'system', { detached: true, source:'system' });
       (record.shape.tools || []).forEach((tool,i) => ids.push(item(['shape','tools',i], 'tools', { detached: true, source: name(tool?.name) || 'tool', format: 'json' })));
@@ -238,6 +289,7 @@ export function decode(record, loc, source, state) {
       const ids = claudeParts(m, ['message','content'], true);
       remember(state.blobs ||= {}, record.hash, ids, 1024);
     } else if (record.type === 'api-request' && identity(record.id)) {
+      state.claudeHasWork = true;
       // Newer Claude journals encode request messages as prefix-sharing hash lists.
       const base = record.base && state.requests?.[key(record.base)];
       // Persist only hashes even when an unfamiliar writer supplies a malformed reference.
@@ -251,6 +303,7 @@ export function decode(record, loc, source, state) {
       emit('call', 'start:' + record.id, { callId:record.id,turnId:state.turn,itemIds:ids,composition:complete?'snapshot':'partial' });
       if (hashes.length <= 4096) remember(state.requests ||= {},record.id,hashes,4);
     } else if (record.type === 'assistant' && identity(m.id)) {
+      state.claudeHasWork = true;
       const callId = identity(record.requestRef) || m.id;
       state.model = name(m.model) || state.model;
       if (state.lastAssistant !== callId && !record.requestRef) emit('call','start:' + callId, { callId, turnId:state.turn });
@@ -263,8 +316,17 @@ export function decode(record, loc, source, state) {
       }
       state.lastAssistant = callId;
     } else if (record.type === 'user') {
-      if (!record.isMeta && (typeof m.content === 'string' || m.content?.some(p => p.type === 'text' || p.type === 'image')) && !record.toolUseResult) turn(identity(record.promptId || record.uuid) || rootId);
-      claudeParts(m, ['message','content'], false);
+      const userId = identity(record.promptId || record.uuid) || rootId;
+      if (record.rowSource === 'local' && loc.offset < state.reconcileThrough) {
+        emit('decoderRepair','local-turn:'+rootId,{localTurnId:userId});
+      }
+      if (!record.isMeta && record.rowSource !== 'local' && !record.isCompactSummary &&
+        (typeof m.content === 'string' || m.content?.some(p => p.type === 'text' || p.type === 'image')) && !record.toolUseResult) {
+        state.claudeHasWork = true;
+        turn(userId);
+      }
+      if (record.isCompactSummary) parts(['message','content'],'summary',{operation:'compact'});
+      else claudeParts(m, ['message','content'], false);
     } else if (record.type === 'attachment' && Array.isArray(record.rendered)) {
       const info = knownFile(record.attachment?.filename || record.attachment?.path, source, 'attachment');
       parts(['rendered'], info?.origin || 'system', info || { operation:'attachment' });
@@ -316,7 +378,9 @@ export function decode(record, loc, source, state) {
     if (record.type === 'session.model_change' || record.type === 'session.auto_mode_resolved') {
       state.model = name(data.chosenModel || data.newModel) || state.model;
     } else if (record.type === 'user.message') {
-      turn(identity(data.messageId || record.id) || rootId,{task:taskId(data.parentAgentTaskId)});
+      const id = identity(data.messageId || record.id) || rootId;
+      turn(id,{task:taskId(data.parentAgentTaskId)});
+      if (identity(record.id) && id !== record.id) emit('turn-alias','alias:'+record.id,{turnId:id,alias:record.id});
       addContent(['data','content'],'user');
     } else if (record.type === 'instruction.update' || record.type === 'system.message') {
       addContent(['data','content'],'system',{source:name(data.name) || 'Copilot',operation:record.type});
@@ -335,6 +399,10 @@ export function decode(record, loc, source, state) {
     } else if (record.type === 'assistant.message') {
       const id = linkedCall(data.apiCallId) || identity(data.messageId || record.id) || rootId;
       freeze(id);
+      // Older indexes keyed this response by messageId. Both names are on
+      // this exact record, even when the separate usage row arrived first.
+      const messageId = identity(data.messageId);
+      if (messageId && messageId !== id) emit('call-alias','alias:'+messageId,{callId:id,alias:messageId});
       if (data.usage) usage(id,data.usage);
       if (typeof data.content === 'string') addContent(['data','content'],'assistant');
       if (typeof data.reasoningText === 'string') addContent(['data','reasoningText'],'reasoning');
@@ -384,4 +452,14 @@ function normalizeUsage(v, outside, inclusiveReasoning) {
   return { input:base == null ? undefined : base + (outside ? (cached || 0) + (write || 0) : 0), cached, output:output == null ? undefined : output + (inclusiveReasoning?0:reasoning||0),
     reasoning,total:count(v.total_tokens ?? v.totalTokens ?? v.total),fields:Object.fromEntries(Object.entries(v).filter(([k,n])=>name(k) && count(n)!=null)) };
 }
-const usageSignature = v => key(JSON.stringify(normalizeUsage(v,false,true), ['input','cached','output','reasoning','total']));
+const usageFields = ['input','cached','output','reasoning','total'];
+const usageSignature = v => key(JSON.stringify(normalizeUsage(v,false,true),usageFields));
+function adjustedSignature(cumulative, cost) {
+  const n = normalizeUsage(cumulative,false,true);
+  for (const k of usageFields) {
+    if (n[k] == null) continue;
+    n[k] -= cost[k] || 0;
+    if (n[k] < 0) return null;
+  }
+  return key(JSON.stringify(n,usageFields));
+}

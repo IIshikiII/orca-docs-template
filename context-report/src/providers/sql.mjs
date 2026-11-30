@@ -2,7 +2,11 @@ import { DatabaseSync } from 'node:sqlite';
 import { stat } from 'node:fs/promises';
 import { digest, fieldValue, renderValue, toolInfo } from './decode.mjs';
 import { fileId, pageText } from './jsonl.mjs';
+import { instructionBody, instructionReader } from './opencode-instructions.mjs';
+import { changedMessages } from './sql-updates.mjs';
 import { measure } from './tokens.mjs';
+
+const decoderVersion = 4;
 
 function readOnly(path) {
   const db = new DatabaseSync(path,{readOnly:true,timeout:100});
@@ -35,7 +39,8 @@ function schema(db) {
   const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(t=>t.name));
   const modern = tables.has('session_v2');
   if (!modern && !tables.has('session')) return null;
-  return {sessions:modern?'session_v2':'session',messages:modern?'session_message':'message',parts:modern?'session_part':'part',modern};
+  return {sessions:modern?'session_v2':'session',messages:modern?'session_message':'message',parts:modern?'session_part':'part',modern,
+    instructions:modern && tables.has('instruction_state') && tables.has('instruction_blob')};
 }
 export function* sqlSessions(path,cwds) {
   let db;
@@ -71,7 +76,7 @@ function sessionMetadata(db, table, id) {
   return db.prepare('SELECT ' + desired.filter(c=>columns.has(c)).join(',') + ' FROM ' + table + ' WHERE id=?').get(id);
 }
 
-function messageEvents(source, generation, row, message, parts, session) {
+function messageEvents(source, generation, row, message, parts, session, instructions) {
   const events = [];
   const role = row.role || message.role || message.type;
   const model = message.modelID || message.model?.modelID || message.model?.id;
@@ -84,6 +89,7 @@ function messageEvents(source, generation, row, message, parts, session) {
   if ((role === 'assistant' || role === 'compaction' && message.tokens) && !inherited) {
     const turnId = identity(message.parentID) ? message.parentID : undefined;
     events.push({type:'call',id:'start:' + row.id,callId:row.id,turnId,at:row.time_created});
+    if (role === 'assistant' && instructions?.forCall) events.push(...instructions.forCall(row, model));
     const usage = accounting(message.tokens);
     if (usage) events.push({type:'usage',id:'usage:'+row.id+':'+row.time_updated,callId:row.id,turnId,
       at:message.time?.completed ?? row.time_updated,...usage});
@@ -91,39 +97,55 @@ function messageEvents(source, generation, row, message, parts, session) {
   if (role === 'compaction' && message.status === 'completed' && !inherited) {
     events.push({type:'compact',id:'compact:' + row.id,at:row.time_updated,automatic:message.reason === 'auto'});
   }
-  function add(data, ref, field, origin, info = {}) {
+  function add(data, ref, field, origin, info = {}, slot, inner = field) {
     const value = fieldValue(data,field);
-    const eventId = 'item:' + row.id + ':' + (ref.partId ?? 'message') + ':' + field.join('.');
-    events.push({type:'item',id:eventId,itemId:eventId,origin,at:row.time_updated,...info,
+    const eventId = 'item:' + row.id + ':' + (slot ?? ref.partId ?? 'message') + ':' + inner.join('.');
+    events.push({type:'item',id:eventId,itemId:eventId,origin,at:role==='user' ? row.time_created : row.time_updated,...info,
       ...measure(typeof value === 'string' ? value : undefined,model),
-      locator:typeof value === 'string' ? {...locator,...ref,field} : undefined});
+      locator:typeof value === 'string' ? {...locator,...ref,field,contentHash:digest(value)} : undefined});
   }
-  function content(data, ref, field, block) {
+  function content(data, ref, field, block, slot) {
     if (!block || typeof block !== 'object') return;
+    const fragment = (inner,origin,info) => add(data,ref,[...field,...inner],origin,info,slot,slot==null ? [...field,...inner] : inner);
     if (block.type === 'tool') {
       const info = toolInfo(block.name || block.tool,block.state?.input,source);
       if (Array.isArray(block.state?.content)) {
-        block.state.content.forEach((v,i)=>add(data,ref,[...field,'state','content',i,...(typeof v?.text==='string'?['text']:[])],info.origin,info));
-      } else if (block.state?.status === 'completed') add(data,ref,[...field,'state','output'],info.origin,info);
+        block.state.content.forEach((v,i)=>fragment(['state','content',i,...(typeof v?.text==='string'?['text']:[])],info.origin,info));
+      } else if (block.state?.status === 'completed') fragment(['state','output'],info.origin,info);
       return;
     }
     const origin = block.type === 'reasoning' ? 'reasoning' : ['assistant','user','system'].includes(role) ? role : 'unknown';
-    if (typeof block.text === 'string') add(data,ref,[...field,'text'],origin);
-    else if (['file','image','media'].includes(block.type)) add(data,ref,field,origin);
+    if (typeof block.text === 'string') fragment(['text'],origin);
+    else if (['file','image','media'].includes(block.type)) fragment([],origin);
   }
   const ref = {hash:digest(row.data)};
+  // The live assistant may move its pending inline blocks to the permanent
+  // part table as they stream. Publish its outgoing history on completion.
+  if (role === 'assistant' && message.time?.created != null && message.time?.completed == null && !message.finish && !message.error) {
+    return {events,bytes:0,skipped:0};
+  }
   if (typeof message.text === 'string') add(message,ref,['text'],role==='user'?'user':role==='system'?'system':'unknown');
   if (role === 'compaction' && typeof message.summary === 'string') add(message,ref,['summary'],'summary');
-  if (Array.isArray(message.content)) message.content.forEach((v,i)=>content(message,ref,['content',i],v));
-  let bytes = 0, skipped = 0;
+  let bytes = 0, skipped = 0, nextSlot = 0;
+  const durableIds = new Set();
   for (const p of parts) {
+    if (row.seq != null) nextSlot = Math.max(nextSlot, Number(p.partId)+1);
     if (!p.data) { skipped++; continue; }
     try {
       const v = JSON.parse(p.data);
       bytes += p.bytes;
-      content(v,{hash:digest(p.data),partId:p.partId},[],v);
+      if (identity(v.id)) durableIds.add(v.id);
+      if (identity(v.callID)) durableIds.add('tool:'+v.callID);
+      content(v,{hash:digest(p.data),partId:p.partId},[],v,p.partId);
     } catch { skipped++; }
   }
+  let inlineSlot = nextSlot;
+  if (Array.isArray(message.content)) message.content.forEach((v,i)=>{
+    if (v && (identity(v.id) && durableIds.has(v.id) || identity(v.callID) && durableIds.has('tool:'+v.callID))) return;
+    // OpenCode 2 assembles permanent parts first, followed by pending inline
+    // blocks. An inline block keeps its logical position when externalized.
+    content(message,ref,['content',i],v,row.seq != null ? inlineSlot++ : undefined);
+  });
   return {events,bytes,skipped};
 }
 
@@ -133,23 +155,29 @@ export async function readSqlBatch(source, previous, {signal} = {}) {
     const st = await stat(source.path), generation = fileId(st);
     const wal = await stat(source.watchFile || source.path+'-wal').catch(()=>null);
     const watching = {mtime:st.mtimeMs,watchMtime:wal?.mtimeMs ?? -1,watchSize:wal?.size ?? -1,seenSize:st.size};
-    if (previous?.generation === generation && previous.decoderVersion === 2 && !previous.more && previous.available !== false &&
+    if (previous?.generation === generation && previous.decoderVersion === decoderVersion && !previous.more && previous.available !== false &&
       Object.entries(watching).every(([k,v])=>previous[k]===v)) {
       return {events:[],checkpoint:previous,bytesRead:0,skipped:0,more:false,available:true};
     }
     signal?.throwIfAborted();
     db = readOnly(source.path);
+    // A provider can advance a compaction epoch or append result parts while
+    // we read. Pin the journal and its instruction state to one bounded batch.
+    db.exec('BEGIN');
     const sch = schema(db);
     if (!sch) throw Error();
     const session = sessionMetadata(db,sch.sessions,source.nativeId);
     if (!session || source.cwd && session.directory !== source.cwd) throw Error();
-    const cp = previous?.generation === generation && previous.decoderVersion === 2 ?
-      {...previous} : {generation,decoderVersion:2,line:0,state:{time:-1,id:''}};
-    const {time,id} = cp.state;
-    const payload = 'length(data) AS bytes,CASE WHEN length(data)<=2097152 THEN data END AS data';
-    const query = 'SELECT id,time_created,time_updated,' + (sch.modern?'type AS role,seq,':'') + payload + ' FROM ' + sch.messages +
-      ' WHERE session_id=? AND (time_updated>? OR (time_updated=? AND id>?)) ORDER BY time_updated,id LIMIT 33';
-    const rows = db.prepare(query).all(source.nativeId,time,time,id);
+    const sameFile = previous?.generation === generation && (!previous.path || previous.path === source.path) &&
+      (!previous.source || previous.source.nativeId === source.nativeId);
+    const cp = sameFile && previous.decoderVersion === decoderVersion ?
+      {...previous} : {generation,decoderVersion,line:0,state:{}};
+    const payload = 'length(CAST(data AS BLOB)) AS bytes,CASE WHEN length(CAST(data AS BLOB))<=2097152 THEN data END AS data';
+    const batch = changedMessages(db,sch,source.nativeId,cp.state,sameFile && previous.decoderVersion < decoderVersion);
+    cp.state = batch.state;
+    const rows = batch.rows;
+    const instructions = sch.instructions && rows.some(row => row.role === 'assistant') ?
+      instructionReader(db, source, generation, cp) : null;
     const events = [];
     if (identity(session.parent_id)) events.push({type:'lineage',id:'parent:' + source.nativeId,parentNativeId:session.parent_id});
     const lifetime = accounting({input:session.tokens_input,output:session.tokens_output,reasoning:session.tokens_reasoning,
@@ -159,20 +187,31 @@ export async function readSqlBatch(source, previous, {signal} = {}) {
       events.push({type:'lifetime',id:'provider-total:' + total,total});
     }
     const partKey = sch.modern ? 'ordinal' : 'id';
+    const messageRow = db.prepare('SELECT ' + payload + ' FROM ' + sch.messages + ' WHERE id=? AND session_id=?');
     const parts = db.prepare('SELECT ' + partKey + ' AS partId,' + payload + ' FROM ' + sch.parts +
       ' WHERE session_id=? AND message_id=? ORDER BY ' + (sch.modern?'ordinal':'time_created,id') + ' LIMIT 513');
     let bytesRead = 0, skipped = 0;
-    for (const row of rows.slice(0,32)) {
-      cp.line++; cp.state = {time:row.time_updated,id:row.id};
-      if (!row.data) { skipped++; continue; }
+    for (const row of rows) {
+      cp.line++;
+      const record = messageRow.get(row.id,source.nativeId);
+      if (!record?.data) { skipped++; continue; }
       try {
-        bytesRead += row.bytes;
-        const result = messageEvents(source,generation,row,JSON.parse(row.data),parts.iterate(source.nativeId,row.id),session);
+        bytesRead += record.bytes;
+        const result = messageEvents(source,generation,{...row,data:record.data},JSON.parse(record.data),
+          parts.iterate(source.nativeId,row.id),session,instructions);
         events.push(...result.events); bytesRead += result.bytes; skipped += result.skipped;
+        if (row.repair) {
+          const call = result.events.find(e=>e.type==='call'), turn = result.events.find(e=>e.type==='turn');
+          const compact = result.events.find(e=>e.type==='compact');
+          if (turn) cp.state.replayTurn = turn.turnId;
+          events.push({type:'sql-replay',id:'sql4:'+row.id,at:row.time_created,callId:call?.callId,turnId:call?.turnId ?? cp.state.replayTurn,
+            submitted:turn?.turnId,compactId:compact?.id,
+            itemIds:result.events.filter(e=>e.type==='item' && !e.detached).map(e=>e.itemId)});
+        }
       } catch { skipped++; }
     }
-    Object.assign(cp,watching,{offset:st.size,more:rows.length>32});
-    return {events,checkpoint:cp,bytesRead,skipped,more:cp.more,available:true};
+    Object.assign(cp,watching,{offset:st.size,more:batch.more});
+    return {events,checkpoint:cp,bytesRead:bytesRead+(instructions?.bytes ?? 0),skipped:skipped+(instructions?.skipped ?? 0),more:cp.more,available:true};
   } catch (error) {
     if (signal?.aborted) throw error;
     return {events:[],checkpoint:previous || {},bytesRead:0,skipped:0,more:false,available:false};
@@ -185,6 +224,7 @@ export async function readSqlBody(loc,page) {
   try {
     if (fileId(await stat(loc.path)) !== loc.generation) return {available:false};
     db = readOnly(loc.path);
+    if (loc.instructionBlob) return pageText(instructionBody(db, loc), page);
     const sch = schema(db), isPart = loc.partId != null;
     const where = isPart ? 'message_id=? AND ' + (sch.modern?'ordinal':'id') + '=?' : 'id=?';
     const query = db.prepare('SELECT data FROM ' + (isPart?sch.parts:sch.messages) + ' WHERE session_id=? AND ' + where + ' AND length(data)<=2097152');

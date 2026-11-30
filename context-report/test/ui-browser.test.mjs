@@ -78,7 +78,8 @@ function bridge() {
       if(name==='report.body') return window.demo.sourceExists?
         {available:true,text:args.offset?'PAGE 2':'<script>private source</script>',nextOffset:args.offset?null:20}:
         {available:false,text:'',nextOffset:null}
-      if(name==='report.settings') return {providers:[{provider:'codex',surfaces:['Терминал'],usage:'call',observed:true,hookSupported:true,hookEnabled:false}],diagnostics:{}}
+      if(name==='report.settings') return {providers:[{provider:'codex',surfaces:['Терминал'],usage:'call',observed:true,
+        modes:[{mode:'terminal',sessions:2,withJournal:1,calls:5,metered:3}],hookSupported:true,hookEnabled:false}],diagnostics:{}}
       if(name==='report.read' && window.demo.empty) return {...state(),sessions:[],currentSessionId:null,selectedSession:null,selectedTurn:null,selectedCall:null,totals:{total:null,subagents:null}}
       if(name==='report.read') return {...state(),selectedCall:{...(args.callId==='c2'?two:one),items}}
       if(name==='report.open') return {opened:true}
@@ -147,6 +148,9 @@ test('both frames render, open a real detail path, page source text and retain f
   await click('sources')
   await until(text('Источники и сбор'))
   await until('!!document.querySelector(\'[data-key="provider-codex"]\')')
+  await evaluate('document.querySelector(\'[data-key="provider-codex"] summary\').click()')
+  assert.deepEqual(await evaluate('[...document.querySelectorAll(".coverage-table tbody tr>*")].map(cell=>cell.innerText)'),
+    ['Терминал','2','1','5','3'])
   await click('usage-view')
   await until(text('Расход по запросам'))
   await evaluate('demo.empty=true;demo.events["report.changed"]({projectId:"project",revision:5})')

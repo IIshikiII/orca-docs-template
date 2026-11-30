@@ -105,7 +105,7 @@ function history(data,state,a) {
   if(!state.historyOpen) return null
   const list=el('ul',{class:'list'})
   rows.slice(0,state.historyLimit).forEach(row=>list.append(el('li',{},action('history-'+row.id,[
-    el('span',{class:'stack-label'},el('strong',{},providerName(row.provider)),meta([row.workspaceName,when(row.startedAt??row.updatedAt),row.ordinal>1?'после /clear':null].filter(Boolean).join(' · '))),
+    el('span',{class:'stack-label'},el('strong',{},providerName(row.provider)),meta([row.workspaceName,when(row.startedAt??row.updatedAt),(row.afterClear || row.ordinal>1)?'после /clear':null].filter(Boolean).join(' · '))),
     el('span',{class:'num'},amount(usage(row),'ток.'))],()=>a.session(row.id),{class:'list-button','aria-current':String(row.id===data.selectedSession?.id)}))))
   return el('div',{class:'history',key:'history-scroll','data-scroll':'true'},list,
     (rows.length>state.historyLimit || data.sessionCount>rows.length) && action('more-history','Ещё сессии',a.moreHistory))
@@ -134,6 +134,13 @@ function settingsPanel(state,a) {
     const provider=entry.provider || entry.agent, details=el('details',{key:'provider-'+provider})
     const surfaces=sourceStatus(entry.surfaces??entry.surface??'unverified')
     details.append(el('summary',{},providerName(provider),' ',el('small',{},surfaces)),el('p',{class:'note'},entry.observed?'Обнаружен в проекте':'В проекте пока не наблюдался'))
+    if(entry.modes?.length) {
+      const modes={native:'Чат Orca',terminal:'Терминал',history:'Режим неизвестен'}
+      details.append(el('table',{class:'data-table coverage-table','aria-label':'Покрытие истории проекта'},
+        el('thead',{},el('tr',{},['Режим','Сессии','С журналом','Вызовы','Со счётчиками'].map(text=>el('th',{scope:'col'},text)))),
+        el('tbody',{},entry.modes.map(row=>el('tr',{},el('th',{scope:'row'},modes[row.mode]??row.mode),
+          [row.sessions,row.withJournal,row.calls,row.metered].map(value=>el('td',{},count(value))))))))
+    }
     const fields={...entry,...entry.capabilities}
     const knownFields=Object.entries(names).filter(([key])=>fields[key]!=null).map(([key,title])=>[title,sourceStatus(fields[key])])
     if(knownFields.length) details.append(dl(knownFields))
@@ -199,10 +206,11 @@ function itemTable(call,state,a) {
   for(const row of list.slice(0,state.itemLimit)) {
     const k=row.origin in originLabels ? row.origin : 'unknown'
     const key=rowKey(row), open=state.openItems.has(key), info=state.bodies.get(row.id)
-    const ref=[row.ref,basisName(row.basis)].filter(Boolean).join(' · ')
+    const shortRef=row.ref?.replace(/\b[\da-f]{64}\b/ig,hash=>hash.slice(0,12)+'…')
+    const ref=[shortRef,basisName(row.basis)].filter(Boolean).join(' · ')
     const source=[row.operation,row.source].filter((s,i,arr)=>s&&arr.indexOf(s)===i).join(' · ')
     body.append(el('tr',{},el('td',{},action('item-'+key,[icon(open?'down':'next'),swatch(k,originLabels),originLabels[k]],()=>a.item(row),{class:'row-toggle','aria-expanded':String(open)})),
-      el('td',{},el('div',{class:'source-name'},source||'—'),el('div',{class:'ref'},ref)),
+      el('td',{},el('div',{class:'source-name'},source||'—'),el('div',{class:'ref',title:row.ref},ref)),
       el('td',{class:'right'},itemCount(row.size,row.basis)),hasDelta&&el('td',{class:'right'},deltaText(row.delta))))
     if(open) {
       const content=el('div',{class:'body-box'},el('div',{class:'meta'},[basisName(row.basis),row.method,row.ref].filter(Boolean).join(' · ')))
@@ -284,6 +292,6 @@ export function report(data,state,a) {
       action('usage-view','Расход',()=>a.mode('usage'),{'aria-pressed':String(state.mode==='usage')}),
       action('composition-view','Состав',()=>a.mode('composition'),{'aria-pressed':String(state.mode==='composition'),disabled:!row.turns?.length})),
       el('span',{class:'meta session-totals'},[(state.fromDay||state.toDay?'За период ':'Всего за сессию ')+amount(usage(row),'ток.'), 'из них субагенты '+count(usage(row).subagents),
-        (state.fromDay||state.toDay)&&'за всю сессию '+amount(row.lifetime,'ток.'),row.ordinal>1&&'после /clear'].filter(Boolean).join(' · '))),
+        (state.fromDay||state.toDay)&&'за всю сессию '+amount(row.lifetime,'ток.'),(row.afterClear || row.ordinal>1)&&'после /clear'].filter(Boolean).join(' · '))),
     state.mode==='composition'?composition(row,data,state,a):consumption(row,data,state,a))]
 }

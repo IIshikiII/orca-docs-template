@@ -59,7 +59,7 @@ The [benchmark](../../context-report/qa/benchmark.mjs) has two paths. The deskto
 | Idle minute without report frames | 5 ms CPU, unchanged 82 MiB RSS, zero journal bytes and records read, queue depth zero. An idle Node control used 1 ms CPU and 55 MiB RSS over the corresponding minute. |
 | Offline and archive | Rotation, disposal/recreation of the collector and index, and deletion preserved the expected final 31,704 tokens. The marker was absent from plugin-owned files. Zero socket/fetch attempts were observed. |
 
-A desktop-wide Orca application restart in the middle of indexing was not performed in the user's running desktop. The collector restart at a committed checkpoint and the real worker restart isolate the same persistence boundary. Resource values describe this machine and these fixtures.
+The full application restart was subsequently exercised in an isolated desktop profile. The worker resumed the saved checkpoint after 755 calls and finished with the original 2,048 distinct responses and 49,152 tokens. [Full desktop restart and reproduction](RESTART.md)
 
 ## Visual inspection
 
@@ -75,10 +75,20 @@ A desktop-wide Orca application restart in the middle of indexing was not perfor
 
 Theme-controlled captures ran with the Orca window minimized and checked the returned theme and error list. The initial visible dark sidebar used the current desktop theme. The full unfiltered project headline changed as test agents ran. The explicit oracle date makes the composition and deletion screenshots directly comparable.
 
-## Verification and remaining work
+## Verification
 
-Final repository checks passed: 30 Python harness tests, four Node rollout tests and two tests of the existing Orca plugin. The new plugin passed all 41 tests through Orca, including the Chromium UI suite, plus manifest validation and the Orca editor check.
+The 1.0.0 run passed 30 Python harness tests, four Node rollout tests, two tests of the existing Orca plugin and 41 Context Report tests, including the Chromium UI suite. Orca validated the manifest and rendered both plugin surfaces.
 
-- Extend provider-specific decoding beyond Orca metadata for agents such as Cursor, Qwen Code, Grok, Antigravity and Devin. The runtime matrix already exposes the coverage of each reader.
-- Complete live authenticated coverage of the remaining agent/surface combinations. Verify real executions of automatic compaction and a provider-ID-changing clear on additional providers. These rare branches currently also have deterministic replay coverage.
-- Repeat the interrupted-backfill scenario with a full desktop application restart in a separate Orca profile. This run restarted the real plugin worker and separately tested recovery from a mid-backfill checkpoint.
+## Follow-up on the same demo
+
+- Orca exposed 20 agent kinds. Eight ran with an existing login or free model. The remaining ten lacked configured access and two had unavailable launchers. The inventory gives the reason for each exclusion and the live coverage for each operational agent. [Provider access](PROVIDER-ACCESS.md)
+- The desktop decoded actual automatic and manual Codex compaction and a clear with changed provider IDs in both native Codex and terminal Claude Code. Independent per-response counters matched the worker. A separate Claude request completed without triggering automatic compaction. [Commands, counts and boundaries](BOUNDARIES.md)
+- A separate offline desktop was killed partway through backfill. The new runtime resumed without repeating any charge. [Recovery measurements and screenshot](RESTART.md)
+
+Both OpenCode terminal launchers returned the requested marker. The independent assistant rows measured 7,263 and 7,256 tokens. Their provider session counters were 8,158 and 8,036. The difference remains at session scope. Each session had one measured model call and appeared once in the project, including when Orca's history used the other OpenCode launcher name for the same provider ID. Across the two inputs the worker exposed the demo `AGENTS.md`, tool descriptions and system instructions using the stored instruction epoch. Expanding the file returned the 529 recorded bytes.
+
+The terminal Copilot request measured 19,654 input and 14 output tokens, including 6,656 cached input. The original native session reopened with one request and one call of 17,248 tokens. Upgrading the existing index reconciled the alternative message, event and API identifiers on the same provider records. Kimi attributed the embedded project instructions after verifying their recorded hash in native and terminal journals. Its session totals stayed at 28,695 and 28,562.
+
+For visual review, an isolated Orca Desktop profile opened the registered demo worktree with a copy of the single 8,158-token session's journal rows. The stored instructions expanded inside the real custom editor. The original provider blob identifier was available on expansion. The profile had no Orca launch receipt for that copied journal, so the coverage table correctly showed one metered call with an unknown launch surface. [Expanded OpenCode instructions](opencode-instructions.png) · [Project coverage table](provider-coverage.png)
+
+Version 1.1.0 passed all 60 Context Report tests through Orca, including the Chromium interaction suite. Manifest validation and the panel/editor checks passed. The repository checks passed all 30 Python tests, four rollout tests and two harness plugin tests. The verified Orca plugin content hash was `2e186781726db9250b3e49bb47ad7a17d959cc6253fc5069b12532bf39931e78`.

@@ -88,14 +88,22 @@ export class NativeJournal {
     const boundaries = this.db.prepare(`SELECT ordinal, json_extract(payload_json,'$.body.contextClear.operationId') AS id,
       json_extract(payload_json,'$.body.contextClear.clearedAt') AS at FROM journal_items
       WHERE session_id=? AND epoch=? AND context_clear=1 AND hidden=0 ORDER BY ordinal`).all(...args)
-    for (const b of boundaries) {
+    const starts = new Map(), ends = new Map()
+    for (const [i,b] of boundaries.entries()) {
       if (!b.id || !Number.isSafeInteger(b.at)) continue
       const owner = identityAt(b.ordinal)
-      const next = threads.find(t => t.first > b.ordinal)?.id ?? record.adopted
+      const following = boundaries[i+1]?.ordinal ?? Infinity
+      const next = threads.find(t => t.first > b.ordinal && t.first < following)?.id ??
+        (i === boundaries.length-1 ? record.adopted : null)
+      if (next && next !== owner) {
+        ends.set(owner,b.ordinal)
+        starts.set(next,b.ordinal)
+      }
       events.get(owner)?.push({type:'clear', id:b.id, at:b.at, ...(next && next !== owner ? {nextNativeId:next} : {})})
     }
     return [...ids].map(id => ({...record, nativeId:id, id, provider:record.provider, surface:'native',
       placeholder: id === record.hostSessionId && !record.adopted, events: events.get(id),
+      journalStart:starts.get(id) ?? 0,journalEnd:ends.get(id) ?? Number.MAX_SAFE_INTEGER,
       current: id === (record.adopted || threads.at(-1)?.id || record.hostSessionId)}))
   }
   // Use only submitted, structured native turns if there is no provider transcript.
@@ -105,8 +113,9 @@ export class NativeJournal {
     try {
       return this.db.prepare(`SELECT ordinal, turn_id AS id,
         json_extract(payload_json,'$.body.startedAt') AS at FROM journal_items
-        WHERE session_id=? AND epoch=? AND ordinal>? AND kind='turn' AND hidden=0 AND turn_id IS NOT NULL
-        ORDER BY ordinal LIMIT 128`).all(entry.hostSessionId, entry.epoch, after)
+        WHERE session_id=? AND epoch=? AND ordinal>? AND ordinal<? AND kind='turn' AND hidden=0 AND turn_id IS NOT NULL
+        ORDER BY ordinal LIMIT 128`).all(entry.hostSessionId, entry.epoch, Math.max(after,entry.journalStart ?? 0),
+          entry.journalEnd ?? Number.MAX_SAFE_INTEGER)
     } catch { return [] }
   }
 }

@@ -1,4 +1,5 @@
-import { decode, time } from './ledger-schema.mjs'
+import { compositionBreakdown, decode, time } from './ledger-schema.mjs'
+import {providerFamily} from './provider-identity.mjs'
 
 const zero = () => ({ total:null,subagents:0,input:0,cached:0,output:0,unallocated:0,
   measuredTokens:0,partial:false,estimated:false })
@@ -53,10 +54,10 @@ function sessionIndex(db,project,from,to) {
   for (const row of db.all(`SELECT s.* FROM sessions s JOIN streams n ON n.id=s.stream
     WHERE n.project=? ORDER BY s.ordinal`,project)) {
     const stream = streams.get(row.stream)
-    const entry = { id:row.id,stream:row.stream,nativeId:stream.native,provider:stream.provider,
+    const entry = { id:row.id,stream:row.stream,nativeId:stream.native,provider:stream.agentKind ?? stream.provider,
       hostId:stream.host,workspaceId:stream.workspace,workspaceName:stream.workspaceName,
       surface:stream.surface,startedAt:row.born,updatedAt:row.updated ?? stream.updated,
-      endedAt:row.ended,ordinal:row.ordinal,parentId:null,unresolvedParent:false,
+      endedAt:row.ended,ordinal:row.ordinal,afterClear:!!row.afterClear,parentId:null,unresolvedParent:false,
       available:sources.has(stream.id) ? !!sources.get(stream.id).available : null,
       missingSources:sources.has(stream.id) && !sources.get(stream.id).allAvailable,
       children:[],childCoverage:[],direct:zero(),range:zero(),undated:zero(),totals:zero(),lifetime:zero(),hasRange:false }
@@ -188,7 +189,7 @@ function sessionIndex(db,project,from,to) {
         if (authority < comparison.total) {
           // Keep estimates inspectable either side of clear. Replace their combined
           // charge only at its proven physical-session scope; it has no date or turn.
-          conflicts.push({provider:stream.provider,nativeId:stream.native,reported:authority,details:comparison.total})
+          conflicts.push({provider:stream.agentKind ?? stream.provider,nativeId:stream.native,reported:authority,details:comparison.total})
           charge = { ...zero(),total:authority-comparison.total,input:-comparison.input,cached:-comparison.cached,
             output:-comparison.output,unallocated:authority-comparison.unallocated,partial:true,
             measuredTokens:authority-comparison.measuredTokens }
@@ -232,14 +233,14 @@ function sessionIndex(db,project,from,to) {
 function sessionRow(s) {
   return { id:s.id,nativeId:s.nativeId,provider:s.provider,hostId:s.hostId,workspaceId:s.workspaceId,
     workspaceName:s.workspaceName,surface:s.surface,startedAt:s.startedAt,updatedAt:s.updatedAt,
-    endedAt:s.endedAt,ordinal:s.ordinal,parentId:s.parentId,unresolvedParent:s.unresolvedParent,
+    endedAt:s.endedAt,ordinal:s.ordinal,afterClear:s.afterClear,parentId:s.parentId,unresolvedParent:s.unresolvedParent,
     totals:s.totals,lifetime:s.lifetime,discrepancy:s.discrepancy ?? 0,available:s.available,
     missingSources:s.missingSources,childCount:s.children.length,historyReconciliation:s.historyReconciliation ?? null,
     ambiguousLifetime:s.ambiguousLifetime ?? null }
 }
 
 function callRow(c,ordinal) {
-  const d = decode(c.breakdown)
+  const d = compositionBreakdown(c)
   const usage = decode(c.usage,{})
   const input = usage.input?.size ?? (d.known || (c.mode === 'snapshot' && !d.unknown) ? d.size : null)
   const counts = { ...d.counts }
@@ -258,41 +259,49 @@ function callRow(c,ordinal) {
       basis:{ measured:d.measured,tokenizer:d.tokenizer,coarse:d.coarse } } }
 }
 
+function membership(call) {
+  const prefix = 'SELECT item,pos FROM members WHERE grp=? AND pos<=?'
+  if (!call.supplement) return {sql:prefix,args:[call.grp,call.cutoff]}
+  return {sql:prefix+' UNION ALL SELECT item,pos+? FROM members WHERE grp=?',
+    args:[call.grp,call.cutoff,call.cutoff,call.supplement]}
+}
+
 function itemsFor(db,call,limit,offset) {
-  return db.all(`SELECT i.*,m.pos FROM members m JOIN items i ON i.id=m.item
-    WHERE m.grp=? AND m.pos<=? ORDER BY i.size IS NULL,i.size DESC,m.pos LIMIT ? OFFSET ?`,
-    call.grp,call.cutoff,limit,offset)
+  const rows = membership(call)
+  return db.all(`WITH m AS (${rows.sql}) SELECT i.*,m.pos FROM m JOIN items i ON i.id=m.item
+    ORDER BY i.size IS NULL,i.size DESC,m.pos LIMIT ? OFFSET ?`,...rows.args,limit,offset)
 }
 
 function compareItems(db,items,source,previous) {
-  if (source.grp === previous.grp) {
-    for (const item of items) item.delta = item.size == null ? null : item.order > previous.cutoff ? item.size : 0
-    if (source.cutoff >= previous.cutoff) return []
-  } else {
-    const occurrences = 'SELECT count(*) AS n FROM members WHERE item=? AND grp=? AND pos<=?'
-    const prior = new Map()
-    for (const item of items) {
-      if (!prior.has(item.id)) prior.set(item.id,db.one(occurrences,item.id,previous.grp,previous.cutoff).n)
-      const position = db.one(occurrences,item.id,source.grp,item.order).n
-      item.delta = item.size == null ? null : position > prior.get(item.id) ? item.size : 0
-    }
+  if (source.grp === previous.grp && source.supplement === previous.supplement && source.cutoff >= previous.cutoff) {
+    for (const item of items) item.delta = item.size == null ? null
+      : item.order > previous.cutoff && item.order <= source.cutoff ? item.size : 0
+    return []
+  }
+  const now = membership(source), before = membership(previous)
+  const count = rows => `SELECT count(*) AS n FROM (${rows.sql}) WHERE item=? AND pos<=?`
+  const prior = new Map()
+  for (const item of items) {
+    if (!prior.has(item.id)) prior.set(item.id,db.one(count(before),...before.args,item.id,previous.cutoff+(previous.supplementSize ?? 0)).n)
+    const position = db.one(count(now),...now.args,item.id,item.order).n
+    item.delta = item.size == null ? null : position > prior.get(item.id) ? item.size : 0
   }
   // Counts retain repeated blobs in prefix-sharing provider snapshots. Unchanged
   // append-only histories take the fast path above without reading the earlier list.
   const missing = db.all(`WITH old AS (
-    SELECT item,pos,row_number() OVER(PARTITION BY item ORDER BY pos) AS occurrence
-      FROM members WHERE grp=? AND pos<=?),
-    current AS (SELECT item,count(*) AS occurrences FROM members WHERE grp=? AND pos<=? GROUP BY item)
+    SELECT item,pos,row_number() OVER(PARTITION BY item ORDER BY pos) AS occurrence FROM (${before.sql})),
+    current AS (SELECT item,count(*) AS occurrences FROM (${now.sql}) GROUP BY item)
     SELECT i.*,old.pos FROM old JOIN items i ON i.id=old.item LEFT JOIN current ON current.item=old.item
       WHERE old.occurrence>coalesce(current.occurrences,0) ORDER BY i.size IS NULL,i.size DESC,old.pos`,
-    previous.grp,previous.cutoff,source.grp,source.cutoff)
+    ...before.args,...now.args)
   return missing.map(old=>({...itemRow(old),delta:old.size == null ? null:-old.size}))
 }
 
 function itemRow(item) {
   const locator = decode(item.locator)
   const ref = locator?.line != null ? 'JSONL · '+locator.line
-    : locator?.recordId || (locator?.offset != null ? 'Байт · '+locator.offset:null)
+    : locator?.recordId || (locator?.messageId ? 'SQLite · '+locator.messageId+(locator.partId != null ? ' / '+locator.partId : '')
+      : locator?.offset != null ? 'Байт · '+locator.offset:null)
   return { id:item.id,origin:item.origin,operation:item.operation,source:item.source,size:item.size,
     basis:item.basis,method:item.method,ref,hasLocator:!!locator,order:item.pos }
 }
@@ -303,7 +312,7 @@ export function projectReport(db,project,options) {
   const result = { totals:state.totals,sessions:state.visible.map(sessionRow),undated:state.undated,
     unassignedCoverage:state.extra,coverageConflicts:state.conflicts,selectedSession:null,selectedTurn:null,selectedCall:null }
   const selected = state.visible.find(s=>s.id === options.sessionId)
-    || (options.nativeId && state.visible.find(s=>s.nativeId === options.nativeId && (!options.provider || options.provider === s.provider)))
+    || (options.nativeId && state.visible.find(s=>s.nativeId === options.nativeId && (!options.provider || providerFamily(options.provider) === providerFamily(s.provider))))
     || state.visible.find(s=>!s.parentId) || state.visible[0]
   if (!selected) return result
   const latest = db.one('SELECT id,at,turn,stage,total FROM calls WHERE sid=?'+sqlRange+' ORDER BY at DESC,rowid DESC LIMIT 1',
@@ -343,7 +352,9 @@ export function projectReport(db,project,options) {
   Object.assign(result.selectedSession,{stages,turns:shownTurns,children})
   const turn = shownTurns.find(t=>t.id === options.turnId) || shownTurns[0]
   if (!turn) return result
-  const rawCalls = db.all('SELECT * FROM calls WHERE turn=?'+sqlRange+' ORDER BY coalesce(started,at),rowid',
+  const rawCalls = db.all(`SELECT c.*,x.grp AS supplement,g.count AS supplementSize,g.breakdown AS supplementBreakdown
+    FROM calls c LEFT JOIN call_context x ON x.call=c.id LEFT JOIN groups g ON g.id=x.grp
+    WHERE c.turn=?`+sqlRange+' ORDER BY coalesce(c.started,c.at),c.rowid',
     turn.id,from,from,to,to)
   const calls = rawCalls.map((c,i)=>callRow(c,i+1))
   result.selectedTurn = { ...turn,calls }
@@ -362,7 +373,7 @@ export function projectReport(db,project,options) {
     if (call.input != null && calls[idx-1].input != null) inputDelta = call.input-calls[idx-1].input
   } else for (const item of items) item.delta = null
   result.selectedCall = { ...call,items,removed,inputDelta,
-    itemPage:{offset,total:source.cutoff,more:offset+items.length<source.cutoff},
+    itemPage:{offset,total:source.cutoff+(source.supplementSize ?? 0),more:offset+items.length<source.cutoff+(source.supplementSize ?? 0)},
     observations:db.all('SELECT at,operation,source FROM observations WHERE call=? ORDER BY at LIMIT 100',source.id) }
   return result
 }

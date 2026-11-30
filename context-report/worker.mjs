@@ -7,6 +7,7 @@ import {NativeJournal} from './src/native.mjs'
 import {Collector} from './src/collector.mjs'
 import {ensureLauncher,launcherPath} from './src/workspace.mjs'
 
+import {nativeKey} from './src/provider-identity.mjs'
 import {installedProviders} from './src/inventory.mjs'
 import {reportTransport} from './src/transport.mjs'
 
@@ -63,7 +64,7 @@ export function registerWorker(orca,{index,providers,native,collector:customColl
     for (const bound of ['from','to']) if (input[bound] != null && !Number.isSafeInteger(input[bound])) throw invalid('Некорректная граница периода.')
     if (input.from != null && input.to != null && input.from >= input.to) throw invalid('Проверьте порядок дат.')
     const data = index.report(scope.id,{...input,summaryOnly:input.summaryOnly === true || caller.panel?.contributionId === 'summary' && caller.panel?.surface === 'panel' && caller.panel?.id !== 'orca-cli'})
-    const active = data.sessions.filter(s => s.workspaceId === scope.workspace.id && collector.activeIds.has(JSON.stringify([s.provider,s.nativeId])))
+    const active = data.sessions.filter(s => s.workspaceId === scope.workspace.id && collector.activeIds.has(nativeKey(s.provider,s.nativeId)))
     const preferred = selected.get(scope.id)
     const currentSessionId = data.sessions.find(s => s.id === preferred)?.id ?? active[0]?.id ??
       data.sessions.find(s => s.workspaceId === scope.workspace.id)?.id ?? data.sessions[0]?.id ?? null
@@ -95,15 +96,19 @@ export function registerWorker(orca,{index,providers,native,collector:customColl
     return result
   })
   orca.panels.handle('report.settings',async input => {
-    await currentScope(input?.projectId)
-    const inventory = await installedProviders(collector.observed)
+    const scope = await currentScope(input?.projectId)
+    const coverage = scope ? index.providerCoverage(scope.id) : []
+    const observed = new Set([...collector.observed,...coverage.map(row=>row.agent)])
+    const inventory = await installedProviders(observed)
     const entries = await Promise.all(inventory.map(async row => {
       const provider = row.provider
       const caps = providers.capabilities(provider)
       const hook = await providers.hookState(provider).catch(() => ({supported:provider==='claude',enabled:false,description:'Не удалось прочитать настройки наблюдателя.'}))
       return {...row,...caps,
-        observed:collector.observed.has(provider),hookSupported:hook.supported,hookEnabled:hook.enabled,description:hook.description}
+        observed:observed.has(provider),modes:coverage.filter(r=>r.agent===provider),
+        hookSupported:hook.supported,hookEnabled:hook.enabled,description:hook.description}
     }))
+    if (scope?.id !== collector.scope?.id) throw invalid('Текущий проект изменился.')
     return {providers:entries,diagnostics:collector.diagnostics()}
   })
   orca.panels.handle('report.hook',async input => {

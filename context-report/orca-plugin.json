@@ -3,7 +3,7 @@
   "id": "context-report",
   "name": "Контекст агентов",
   "description": "Расход токенов и состав контекста по проекту, сессиям и запросам.",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "license": "MIT",
   "engines": { "orca": ">=1.4.284" },
   "pluginApi": 1,

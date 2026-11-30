@@ -32,7 +32,12 @@ export function when(value, short = false) {
   const time = new Date(value)
   return Number.isFinite(time.valueOf()) ? (short ? shortDate : dateFormat).format(time) : 'Дата неизвестна'
 }
-export const providerName = id => ({codex: 'Codex', claude: 'Claude Code', gemini: 'Gemini', opencode: 'OpenCode', 'claude-code': 'Claude Code', pi:'Pi', cursor:'Cursor', copilot:'GitHub Copilot', kimi:'Kimi', qwen:'Qwen Code'})[id] || id || 'Агент неизвестен'
+export const providerName = id => ({
+  codex:'Codex',claude:'Claude Code','claude-code':'Claude Code','claude-agent-teams':'Claude Agent Teams',
+  opencode:'OpenCode',opencode2:'OpenCode 2',kilo:'Kilo',kimi:'Kimi Code',copilot:'GitHub Copilot',
+  pi:'Pi',omp:'Oh My Pi',antigravity:'Antigravity',amp:'Amp',kiro:'Kiro',crush:'Crush',freebuff:'Freebuff',
+  cursor:'Cursor',qwen:'Qwen Code','qwen-code':'Qwen Code',grok:'Grok',muse:'Muse',devin:'Devin',gemini:'Gemini'
+})[id] || id || 'Агент неизвестен'
 export const stageName = stage => stage.kind === 'initial' ? 'Начальный контекст' : stage.kind === 'automatic' ? 'Автосжатие' : 'Сжатие контекста'
 export const basisName = basis => basisLabels[basis] || basisLabels.unknown
 export const aggregateBasis = totals => !known(totals?.total) ? 'Нет данных' : totals.estimated ? 'Включает оценки' : totals.partial ? 'Частичные данные' : 'Данные провайдера'
@@ -68,7 +73,7 @@ export function dateBounds(start, end) {
 }
 
 export function sessionLabel(row) {
-  return [providerName(row.provider), when(row.startedAt ?? row.updatedAt, true), row.workspaceName || 'Рабочая область', row.ordinal > 1 ? 'после /clear' : null]
+  return [providerName(row.provider), when(row.startedAt ?? row.updatedAt, true), row.workspaceName || 'Рабочая область', (row.afterClear || row.ordinal > 1) ? 'после /clear' : null]
     .filter(Boolean).join(' · ')
 }
 

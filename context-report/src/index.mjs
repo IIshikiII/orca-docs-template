@@ -1,11 +1,14 @@
 import { DatabaseSync } from 'node:sqlite'
 import { closeSync, mkdirSync, openSync } from 'node:fs'
 import { dirname } from 'node:path'
-import { addItem, basis, basisRank, decode, emptyBreakdown, key, label, migrateFromOne, migrateFromTwo,
-  migrateFromThree, migrateFromFour, origins, schema,
+import { addItem, basis, basisRank, compositionBreakdown, decode, emptyBreakdown, key, label, migrateFromOne, migrateFromTwo,
+  migrateFromThree, migrateFromFour, migrateFromFive, migrateFromSix, origins, schema,
   schemaVersion, time, tokens } from './ledger-schema.mjs'
 import { projectReport } from './ledger-report.mjs'
-import { splitIndexedHistory } from './ledger-boundaries.mjs'
+import { splitItem } from './item-slices.mjs'
+import { repairSqlProjection } from './sql-replay.mjs'
+import { launchIdentity, migrateProviderIdentities, providerFamily, resolveParentAliases } from './provider-identity.mjs'
+import { repairJournalProjection, splitIndexedHistory } from './ledger-boundaries.mjs'
 
 const quantities = ['input', 'cached', 'output', 'reasoning', 'total']
 
@@ -35,6 +38,11 @@ export class ReportIndex {
           if (current < 3) this.db.exec(migrateFromTwo)
           if (current < 4) this.db.exec(migrateFromThree)
           if (current < 5) this.db.exec(migrateFromFour)
+          // Development workers can hot-reload between v6/v7 changes. Verify
+          // those additive migrations against the actual private database.
+          if (!this.one("SELECT 1 FROM pragma_table_info('sessions') WHERE name='afterClear'")) this.db.exec(migrateFromFive)
+          if (!this.one("SELECT 1 FROM pragma_table_info('streams') WHERE name='agentKind'")) this.db.exec(migrateFromSix)
+          if (current < 8) migrateProviderIdentities(this)
         }
         this.db.exec('PRAGMA user_version=' + schemaVersion)
       })
@@ -80,49 +88,56 @@ export class ReportIndex {
     if (![projectId, workspaceId, provider, nativeId].every(v => typeof v === 'string' && v.length)) {
       throw new Error('Не хватает идентификаторов проекта, рабочего пространства или агента')
     }
-    const id = key('n', projectId, provider, nativeId)
-    const current = this.one('SELECT * FROM streams WHERE id=?', id)
+    const family = providerFamily(provider)
+    const current = this.one('SELECT * FROM streams WHERE project=? AND provider=? AND native=?', projectId, family, nativeId)
     if (current) {
-      if (current.inferred && !inheritedWorkspace) {
-        this.run('UPDATE streams SET workspace=?,workspaceName=?,host=coalesce(?,host),inferred=0 WHERE id=?',
-          workspaceId,label(scope.workspaceName),label(scope.hostId),id)
-        return this.one('SELECT * FROM streams WHERE id=?',id)
+      const actual = launchIdentity(current,scope)
+      const confirmed = !inheritedWorkspace && (current.inferred ||
+        current.workspace !== workspaceId && actual.surface !== current.surface)
+      if (confirmed || actual.provider !== (current.agentKind ?? current.provider) || actual.surface !== current.surface) {
+        this.run('UPDATE streams SET agentKind=?,surface=?,workspace=?,workspaceName=?,host=?,inferred=? WHERE id=?',
+          actual.provider,actual.surface,confirmed ? workspaceId : current.workspace,
+          confirmed ? label(scope.workspaceName) ?? current.workspaceName : current.workspaceName,
+          confirmed ? label(scope.hostId) ?? current.host : current.host,confirmed ? 0 : current.inferred,current.id)
+        return this.one('SELECT * FROM streams WHERE id=?',current.id)
       }
       return current
     }
+    const id = key('n', projectId, family, nativeId)
     const born = time(scope.startedAt)
-    this.run(`INSERT INTO streams(id,project,host,workspace,workspaceName,provider,native,surface,born,updated,inferred)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?)`, id, projectId, label(scope.hostId), workspaceId, label(scope.workspaceName),
-      provider, nativeId, label(scope.surface), born, time(scope.updatedAt) ?? born,Number(inheritedWorkspace))
+    this.run(`INSERT INTO streams(id,project,host,workspace,workspaceName,provider,native,surface,born,updated,inferred,agentKind)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, id, projectId, label(scope.hostId), workspaceId, label(scope.workspaceName),
+      family, nativeId, label(scope.surface), born, time(scope.updatedAt) ?? born,Number(inheritedWorkspace),provider)
+    resolveParentAliases(this,{id,provider:family,native:nativeId,project:projectId})
     return this.newSession(id, 1, born)
   }
   recordSession(scope) {
     const changed = this.transaction(() => {
-      const exists = this.one('SELECT inferred FROM streams WHERE project=? AND provider=? AND native=?',
-        scope.projectId,scope.provider,scope.nativeId)
+      const exists = this.one('SELECT inferred,agentKind,surface FROM streams WHERE project=? AND provider=? AND native=?',
+        scope.projectId,providerFamily(scope.provider),scope.nativeId)
       const stream = this.ensure(scope)
       const updated = time(scope.updatedAt)
       const started = time(scope.startedAt)
       const host = label(scope.hostId) ?? stream.host
-      const workspace = label(scope.workspaceName) ?? stream.workspaceName
-      const surface = label(scope.surface) ?? stream.surface
+      const workspace = scope.workspaceId === stream.workspace ? label(scope.workspaceName) ?? stream.workspaceName : stream.workspaceName
       const born = minTime(started, stream.born)
       const last = maxTime(updated, stream.updated)
       const dirty = stream.workspaceName !== workspace || stream.host !== host ||
-        stream.surface !== surface || born !== stream.born || last !== stream.updated
+        born !== stream.born || last !== stream.updated
       if (dirty) {
-        this.run('UPDATE streams SET host=?,workspaceName=?,surface=?,born=?,updated=? WHERE id=?',
-          host, workspace, surface, born, last, stream.id)
+        this.run('UPDATE streams SET host=?,workspaceName=?,born=?,updated=? WHERE id=?',
+          host, workspace, born, last, stream.id)
         this.run('UPDATE sessions SET born=coalesce(born,?) WHERE stream=? AND ordinal=1', born, stream.id)
       }
-      return this.setBroad(stream.id, scope.totalTokens, updated, scope.includesChildren) || dirty || !exists || !!exists.inferred
+      return this.setBroad(stream.id, scope.totalTokens, updated, scope.includesChildren) || dirty || !exists ||
+        !!exists.inferred || exists.surface !== stream.surface || exists.agentKind !== stream.agentKind
     })
     if (changed) this.cache.clear()
     return changed
   }
   forgetEmptySession(project, provider, native) {
     const deleted = this.transaction(() => {
-      const stream = this.one('SELECT * FROM streams WHERE project=? AND provider=? AND native=?', project, provider, native)
+      const stream = this.one('SELECT * FROM streams WHERE project=? AND provider=? AND native=?', project, providerFamily(provider), native)
       if (!stream || stream.broad > 0) return false
       if (this.one('SELECT 1 FROM calls WHERE stream=? LIMIT 1',stream.id) ||
         this.one('SELECT 1 FROM items WHERE stream=? LIMIT 1',stream.id) ||
@@ -177,6 +192,21 @@ export class ReportIndex {
       for (const event of events) {
         if (!event || !label(event.type) || !label(event.id, 2048)) continue
         if (event.inherited || (event.ownerNativeId && event.ownerNativeId !== scope.nativeId)) continue
+        // Both are metadata about a known call, possibly in an earlier session.
+        // Replaying them must not advance the open session's timestamps or cursor.
+        if (event.type === 'call-context') {
+          changed += Number(this.setCallContext(s,event))
+          continue
+        }
+        if (event.type === 'call-alias') {
+          const call = this.alias(s.id,event.callId)
+          if (call && event.alias) changed += Number(this.bindCallAlias(s.id,call,event.alias))
+          continue
+        }
+        if (event.type === 'turn-alias') {
+          changed += Number(this.bindTurnAlias(s.id,event.turnId,event.alias))
+          continue
+        }
         // Absolute usage can improve without changing its provider record ID. Structural
         // records and cumulative deltas are applied exactly once, even across rotations.
         if (event.type !== 'usage' || event.cumulative) {
@@ -185,12 +215,23 @@ export class ReportIndex {
           const seen = this.run('INSERT OR IGNORE INTO seen VALUES(?,?,?)', s.id, event.type, occurrence)
           if (!seen.changes) {
             if (event.type === 'item') changed += Number(this.upgradeItem(s,event))
-            if (event.type !== 'clear' || !event.nextNativeId) continue
+            if (event.type === 'compact' && (event.automatic || event.before != null || event.after != null)) {
+              changed += Number(this.run(`UPDATE stages SET kind=CASE WHEN ? THEN 'automatic' ELSE kind END,
+                beforeSize=coalesce(?,beforeSize),afterSize=coalesce(?,afterSize) WHERE id=?`,
+                Number(!!event.automatic),tokens(event.before),tokens(event.after),key('g',s.id,'compact',event.id)).changes)
+            }
+            if (event.type !== 'clear' || (!event.nextNativeId && !event.opensSession)) continue
           }
+        }
+        if (event.type === 'sql-replay') {
+          repairSqlProjection(this,s,event)
+          changed++
+          continue
         }
         const at = time(event.at)
         const priorSession = s.sid
         this.apply(s, event, at, scope)
+        if (event.type === 'decoderRepair') { changed++; continue }
         if (['clear','compact','turn','usage','call'].includes(event.type)) {
           s = this.one('SELECT * FROM streams WHERE id=?', s.id)
         }
@@ -240,6 +281,21 @@ export class ReportIndex {
   itemLocator(project, id) {
     return decode(this.one('SELECT locator FROM items WHERE project=? AND id=?', project, id)?.locator)
   }
+  providerCoverage(project) {
+    return this.all(`WITH measured AS (
+      SELECT sid,count(*) AS calls,sum(CASE WHEN json_extract(usage,'$.total.basis')='measured' OR
+        (json_extract(usage,'$.input.basis')='measured' AND json_extract(usage,'$.output.basis')='measured')
+        THEN 1 ELSE 0 END) AS metered FROM calls WHERE project=? GROUP BY sid
+      ), journals AS (
+      SELECT DISTINCT stream FROM sources WHERE project=? AND json_extract(checkpoint,'$.source.path') IS NOT NULL
+      ) SELECT coalesce(n.agentKind,n.provider) AS agent,
+        CASE WHEN n.surface IN ('terminal','native') THEN n.surface ELSE 'history' END AS mode,
+        count(*) AS sessions,count(j.stream) AS withJournal,
+        sum(coalesce(m.calls,0)) AS calls,sum(coalesce(m.metered,0)) AS metered
+      FROM streams n JOIN sessions s ON s.stream=n.id LEFT JOIN measured m ON m.sid=s.id
+      LEFT JOIN journals j ON j.stream=n.id WHERE n.project=? GROUP BY agent,mode ORDER BY agent,mode`,
+      project,project,project)
+  }
   report(project, options = {}) {
     const revision = this.one('PRAGMA data_version').data_version
     if (revision !== this.externalRevision) {
@@ -251,7 +307,9 @@ export class ReportIndex {
 
   apply(s, e, at, scope) {
     switch (e.type) {
+      case 'decoderRepair': return repairJournalProjection(this,s,e,at)
       case 'item': return this.add(s, e)
+      case 'item-split': return splitItem(this,s,e)
       case 'turn': return this.setTurn(s, e.turnId || e.id, at, e.task)
       case 'call': return this.call(s, e, at, true)
       case 'usage': return this.usage(s, e, at)
@@ -268,8 +326,8 @@ export class ReportIndex {
         return
       }
       case 'spawn': {
-        if (!e.childNativeId || (e.childNativeId === s.native && (!e.childProvider || e.childProvider === s.provider))) return
-        const child = this.ensure({ ...scope, nativeId:e.childNativeId, provider:e.childProvider || s.provider,
+        if (!e.childNativeId || (e.childNativeId === s.native && (!e.childProvider || providerFamily(e.childProvider) === s.provider))) return
+        const child = this.ensure({ ...scope, nativeId:e.childNativeId, provider:e.childProvider || s.agentKind || s.provider, surface:null,
           workspaceId:e.childWorkspaceId || scope.workspaceId, startedAt:at, updatedAt:at },!e.childWorkspaceId)
         const nativeTurn = e.parentTurnId || e.turnId
         const turn = this.findTurn(s,nativeTurn) || (!nativeTurn ? s.turn : null)
@@ -281,7 +339,9 @@ export class ReportIndex {
       }
       case 'lineage': {
         if (!e.parentNativeId) return
-        const parent = key('n', s.project, e.parentProvider || s.provider, e.parentNativeId)
+        const family = providerFamily(e.parentProvider || s.provider)
+        const parent = this.one('SELECT id FROM streams WHERE project=? AND provider=? AND native=?',
+          s.project,family,e.parentNativeId)?.id ?? key('n', s.project, family, e.parentNativeId)
         this.link(s.id, parent, { nativeTurn:e.parentTurnId, nativeCall:e.parentCallId })
         return
       }
@@ -304,10 +364,19 @@ export class ReportIndex {
   clear(s, e, at, scope) {
     const operation = e.operationId || e.id.replace(/^clear:/,'')
     const existing = this.one('SELECT * FROM boundaries WHERE stream=? AND operation=?',s.id,operation)
+    if (e.opensSession && !e.nextNativeId) {
+      // Claude's CLI writes the completed command into the new provider file.
+      // Its first logical session already represents the post-clear context.
+      const first = this.one('SELECT id FROM sessions WHERE stream=? ORDER BY ordinal LIMIT 1',s.id)
+      this.run('UPDATE sessions SET afterClear=1 WHERE id=?',existing?.successor ?? first.id)
+      return
+    }
     const nextNative = e.nextNativeId && e.nextNativeId !== s.native ? e.nextNativeId : null
     if (existing) {
       if (!nextNative || existing.nextNative) return
       const next = this.ensure({...scope,nativeId:nextNative,startedAt:at,updatedAt:at},true)
+      const first = this.one('SELECT id FROM sessions WHERE stream=? ORDER BY ordinal LIMIT 1',next.id).id
+      this.run('UPDATE sessions SET afterClear=1 WHERE id=?',first)
       // The native host can learn the successor ID after reporting the completed clear.
       // Safely retire the interim empty logical shell as soon as both observations agree.
       const temp = existing.successor
@@ -322,7 +391,7 @@ export class ReportIndex {
         this.run('DELETE FROM sessions WHERE id=?',temp)
       }
       this.run('UPDATE boundaries SET nextNative=?,successor=? WHERE stream=? AND operation=?',
-        nextNative,next.sid,s.id,operation)
+        nextNative,first,s.id,operation)
       return
     }
     let previous = this.one('SELECT * FROM sessions WHERE id=?',s.sid)
@@ -344,11 +413,28 @@ export class ReportIndex {
       splitIndexedHistory(this,s,previous,next,at)
       if (history) this.run('UPDATE streams SET sid=?,stage=?,turn=?,grp=? WHERE id=?',s.sid,s.stage,s.turn,s.grp,s.id)
     }
-    this.run('INSERT INTO boundaries VALUES(?,?,?,?,?,?)',s.id,operation,previous.id,next.sid,nextNative,at)
+    const successor = nextNative ? this.one('SELECT id FROM sessions WHERE stream=? ORDER BY ordinal LIMIT 1',next.id).id : next.sid
+    this.run('UPDATE sessions SET afterClear=1 WHERE id=?',successor)
+    this.run('INSERT INTO boundaries VALUES(?,?,?,?,?,?)',s.id,operation,previous.id,successor,nextNative,at)
   }
   findTurn(s, native) {
     if (!native) return null
     return this.one('SELECT id FROM turns WHERE sid=? AND native=?', s.sid, native)?.id ?? null
+  }
+  bindTurnAlias(stream, native, alias) {
+    if (!native || !alias || native === alias) return false
+    const match = this.one(`SELECT a.id AS old,b.id AS current,a.sid,a.ordinal FROM turns a
+      JOIN turns b ON b.sid=a.sid JOIN sessions s ON s.id=a.sid WHERE s.stream=? AND a.native=? AND b.native=?`,
+      stream,alias,native)
+    if (!match) return false
+    for (const table of ['calls','observations','edges','streams']) {
+      this.run('UPDATE '+table+' SET turn=? WHERE turn=?',match.current,match.old)
+    }
+    this.run('UPDATE edges SET nativeTurn=? WHERE parent=? AND nativeTurn=?',native,stream,alias)
+    this.run('DELETE FROM turns WHERE id=?',match.old)
+    this.run('UPDATE turns SET ordinal=-ordinal WHERE sid=? AND ordinal>?',match.sid,match.ordinal)
+    this.run('UPDATE turns SET ordinal=-ordinal-1 WHERE sid=? AND ordinal<0',match.sid)
+    return true
   }
   setTurn(s, native, at, task = null, unassigned = false) {
     const id = key('t', s.sid, native)
@@ -374,14 +460,20 @@ export class ReportIndex {
     const old = this.one('SELECT * FROM items WHERE id=?',id)
     if (!old) return false
     const size = tokens(e.size), grade = basis(e.basis,size)
-    const betterMeasurement = basisRank[grade] > basisRank[old.basis]
+    const locator = decode(old.locator)
+    const emptyPlaceholder = e.locator?.opaque && !locator?.opaque && old.size === 0 &&
+      old.basis !== 'measured' && e.locator.hash === locator?.hash
+    const betterMeasurement = basisRank[grade] > basisRank[old.basis] || emptyPlaceholder
     const next = origins.has(e.origin) ? e.origin : 'unknown'
     const betterOrigin = old.origin !== next && next !== 'unknown' && (old.origin === 'unknown' ||
       old.origin === 'command' && ['file','instructions','external'].includes(next) ||
       old.origin === 'system' && ['instructions','tools'].includes(next) ||
-      old.origin === 'file' && next === 'instructions')
-    const locator = decode(old.locator)
-    const refreshLocation = e.locator && (!locator || (e.locator.hash && e.locator.hash === locator.hash &&
+      old.origin === 'file' && next === 'instructions' ||
+      s.provider === 'kimi' && old.origin === 'user' && next === 'system' && e.operation === 'injection')
+    const relocatedSqlPart = e.locator?.format === 'sql' && locator?.format === 'sql' && e.locator.contentHash &&
+      e.locator.messageId === locator.messageId && (!locator.contentHash && locator.hash === e.locator.hash ||
+        e.locator.contentHash === locator.contentHash && (e.locator.hash !== locator.hash || e.locator.partId !== locator.partId))
+    const refreshLocation = e.locator && (relocatedSqlPart || emptyPlaceholder || !locator || (e.locator.hash && e.locator.hash === locator.hash &&
       (e.locator.generation !== locator.generation || e.locator.path !== locator.path || e.locator.offset !== locator.offset)))
     if (refreshLocation) this.run('UPDATE items SET locator=? WHERE id=?',JSON.stringify(e.locator),id)
     if (!betterMeasurement && !betterOrigin) return !!refreshLocation
@@ -403,6 +495,9 @@ export class ReportIndex {
         this.run('UPDATE calls SET breakdown=? WHERE id=?',call.breakdown,call.id)
         this.saveUsage(call,decode(call.usage),call.at)
       }
+      for (const call of this.all('SELECT c.* FROM call_context x JOIN calls c ON c.id=x.call WHERE x.grp=?',grp)) {
+        this.saveUsage(call,decode(call.usage),call.at)
+      }
     }
     return true
   }
@@ -418,6 +513,48 @@ export class ReportIndex {
   }
   alias(stream, native) {
     return this.one('SELECT call FROM aliases WHERE stream=? AND native=?', stream,native)?.call
+  }
+  bindCallAlias(stream, call, native) {
+    const prior = this.alias(stream,native)
+    if (call === prior) return false
+    if (prior) {
+      const first = this.one('SELECT * FROM calls WHERE id=?',call)
+      const other = this.one('SELECT * FROM calls WHERE id=?',prior)
+      // Keep the verified input snapshot and fold in any independent measurements.
+      this.run('INSERT OR IGNORE INTO call_context SELECT ?,grp FROM call_context WHERE call=?',call,prior)
+      this.run('DELETE FROM call_context WHERE call=?',prior)
+      const extra = decode(other.usage,{})
+      this.saveUsage(first,mergeUsage(decode(first.usage,{}),extra),Object.keys(extra).length ? maxTime(first.at,other.at) : first.at)
+      this.run('UPDATE aliases SET call=? WHERE call=?',call,prior)
+      this.run('UPDATE observations SET call=? WHERE call=?',call,prior)
+      this.run('UPDATE OR IGNORE history_parts SET call=? WHERE call=?',call,prior)
+      this.run('DELETE FROM history_parts WHERE call=?',prior)
+      this.run('DELETE FROM calls WHERE id=?',prior)
+    } else {
+      this.run('INSERT INTO aliases VALUES(?,?,?)',stream,native,call)
+    }
+    return true
+  }
+  setCallContext(stream,event) {
+    if (!Array.isArray(event.itemIds) || !event.callId) return false
+    const callId = this.alias(stream.id,event.callId)
+    if (!callId) return false
+    const group = event.itemIds.length ? key('extra',stream.id,event.itemIds) : null
+    const prior = this.one('SELECT grp FROM call_context WHERE call=?',callId)?.grp ?? null
+    if (prior && event.partial) return false
+    if (group === prior) return false
+    if (group) {
+      if (!this.one('SELECT 1 FROM groups WHERE id=?',group)) {
+        const items = event.itemIds.map(raw => key('i',stream.id,raw))
+        if (items.some(id=>!this.one('SELECT 1 FROM items WHERE id=?',id))) return false
+        this.newGroup(group)
+        for (const id of items) this.append(group,id,null,true)
+      }
+      this.run('INSERT INTO call_context VALUES(?,?) ON CONFLICT(call) DO UPDATE SET grp=excluded.grp',callId,group)
+    } else this.run('DELETE FROM call_context WHERE call=?',callId)
+    const row = this.one('SELECT * FROM calls WHERE id=?',callId)
+    this.saveUsage(row,decode(row.usage,{}),row.at)
+    return true
   }
   call(s, e, at, frozen) {
     const raw = e.callId || e.id
@@ -471,16 +608,7 @@ export class ReportIndex {
     const started = e.startedCallId && this.alias(s.id,e.startedCallId)
     let id = this.alias(s.id,native)
     if (started && started !== id) {
-      if (id) {
-        const other = this.one('SELECT * FROM calls WHERE id=?',id)
-        const first = this.one('SELECT * FROM calls WHERE id=?',started)
-        this.saveUsage(first,mergeUsage(decode(first.usage),decode(other.usage)),maxTime(first.at,other.at))
-        this.run('UPDATE aliases SET call=? WHERE call=?',started,id)
-        this.run('UPDATE observations SET call=? WHERE call=?',started,id)
-        this.run('UPDATE OR IGNORE history_parts SET call=? WHERE call=?',started,id)
-        this.run('DELETE FROM history_parts WHERE call=?',id)
-        this.run('DELETE FROM calls WHERE id=?',id)
-      } else this.run('INSERT INTO aliases VALUES(?,?,?)',s.id,native,started)
+      this.bindCallAlias(s.id,started,native)
       id = started
     }
     const row = id ? this.one('SELECT * FROM calls WHERE id=?',id) : this.call(s,e,at,false)
@@ -503,7 +631,8 @@ export class ReportIndex {
     this.saveUsage(row,mergeUsage(decode(row.usage),update),maxTime(row.at,at))
   }
   saveUsage(row, usage, at) {
-    const a = computeUsage(usage,decode(row.breakdown),row.mode)
+    const extra = this.one('SELECT g.breakdown FROM call_context x JOIN groups g ON g.id=x.grp WHERE x.call=?',row.id)
+    const a = computeUsage(usage,compositionBreakdown({...row,supplementBreakdown:extra?.breakdown}),row.mode)
     this.run(`UPDATE calls SET usage=?,at=?,total=?,bare=?,cached=?,output=?,unallocated=?,partial=?,estimated=?
       WHERE id=?`, JSON.stringify(usage),at,a.total,a.input,a.cached,a.output,a.unallocated,
       Number(a.partial),Number(a.estimated),row.id)

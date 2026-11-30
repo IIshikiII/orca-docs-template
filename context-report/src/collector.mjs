@@ -1,6 +1,7 @@
 import {watch} from 'node:fs'
 import {stat} from 'node:fs/promises'
 import {dirname, basename} from 'node:path'
+import {launchIdentity, nativeKey, providerFamily} from './provider-identity.mjs'
 import {resolveProject} from './workspace.mjs'
 
 const MAX_WATCHES = 64
@@ -8,7 +9,7 @@ const QUEUE_LIMIT = 96
 const FALLBACK_MS = 45_000
 const time = value => typeof value === 'string' ? Date.parse(value) : value
 const keyOf = source => source.key ?? source.path
-const nativeKey = (provider, id) => JSON.stringify([provider, id])
+const boundarySignature = events => (events ?? []).map(e => [e.id,e.nextNativeId]).flat().join('|')
 const checkpointFields = ['offset','line','generation','seenSize','mtime','scanned','lastHook','decoderVersion','watchSize','watchMtime','nativeBoundaries']
 const descriptor = source => Object.fromEntries(Object.entries(source).filter(([k]) =>
   ['key','path','provider','nativeId','workspaceId','kind','format','watchFile','parentNativeId','surface','accountHome','cwd','schema'].includes(k)))
@@ -139,7 +140,12 @@ export class Collector {
       const key = nativeKey(row.provider,row.nativeId)
       const old = this.hints.get(key)
       const combined = {...old,...row, id:row.nativeId, projectId:scope.id,hostId:'local',workspaceName:workspace.name}
-      if (old?.surface === 'native') combined.surface = 'native'
+      Object.assign(combined,launchIdentity(old,row))
+      if (old && old.surface === combined.surface && old.workspaceId !== row.workspaceId) {
+        combined.workspaceId = old.workspaceId
+        combined.workspaceName = old.workspaceName
+      }
+      combined.active = Boolean(old?.active || row.active)
       this.index.recordSession(combined)
       this.hints.set(key,combined)
       this.observed.add(row.provider)
@@ -160,18 +166,20 @@ export class Collector {
         this.partialHistory ||= Boolean(history.value.truncated)
         for (const h of history.value.sessions) {
           if (h.workspaceId !== w.id || (h.hostId && h.hostId !== 'local')) continue
-          const binding = this.hostAliases.get(h.sessionId)
+          const hint = this.hostAliases.get(h.sessionId)
+          const binding = providerFamily(hint?.provider) === providerFamily(h.agent) ? hint : null
           // Orca uses zero for history without a usage report. Keep the
           // number unknown until a provider actually reports a zero.
-          save({provider:h.agent, nativeId:binding?.nativeId ?? h.sessionId, workspaceId:w.id,
+          save({provider:binding?.provider ?? h.agent, nativeId:binding?.nativeId ?? h.sessionId, workspaceId:w.id,
             startedAt:h.createdAt,updatedAt:h.updatedAt,totalTokens:h.totalTokens > 0 ? h.totalTokens : undefined,
             active:h.running,surface:binding ? 'native' : 'history'})
         }
       } else this.partialHistory = true
       if (active.status === 'fulfilled') for (const a of active.value.agents) {
         if (!a.sessionId || !a.agent) continue
-        const bound = this.hostAliases.get(a.sessionId)
-        const r = {provider:a.agent, nativeId:bound?.nativeId ?? a.sessionId,workspaceId:w.id,active:true,surface:bound ? 'native':'terminal'}
+        const hint = this.hostAliases.get(a.sessionId)
+        const bound = providerFamily(hint?.provider) === providerFamily(a.agent) ? hint : null
+        const r = {provider:bound?.provider ?? a.agent, nativeId:bound?.nativeId ?? a.sessionId,workspaceId:w.id,active:true,surface:bound ? 'native':'terminal'}
         save(r)
         if (a.terminalId) this.terminals.set(a.terminalId,r)
       }
@@ -198,7 +206,7 @@ export class Collector {
   }
   observe(event) {
     const who = this.terminals.get(event.terminalId)
-    if (!who || !this.scope || who.provider !== event.agent || !event.callId) return
+    if (!who || !this.scope || providerFamily(who.provider) !== providerFamily(event.agent) || !event.callId) return
     if (event.workspaceId && who.workspaceId !== event.workspaceId) return
     const tool = /^[\w.:-]{1,160}$/.test(event.tool ?? '') ? event.tool : 'tool'
     // Tool completion is evidence, not a model invocation. Raw input/output
@@ -270,19 +278,29 @@ export class Collector {
     }
   }
   nativeOnly() {
-    const located = new Set([...this.sources.values()].map(s => nativeKey(s.provider,s.nativeId)))
+    const located = new Map([...this.sources.values()].map(s => [nativeKey(s.provider,s.nativeId),s]))
     for (const hint of this.hints.values()) {
-      if (!hint.hostSessionId || located.has(nativeKey(hint.provider,hint.nativeId))) continue
+      if (!hint.hostSessionId) continue
+      const source = located.get(nativeKey(hint.provider,hint.nativeId))
+      const signature = boundarySignature(hint.events)
+      if (source && !this.missing.has(keyOf(source))) {
+        // On adoption the outgoing journal is idle and may never grow again.
+        // Its existing checkpoint still needs the completed command's new ID.
+        if (signature && this.index.checkpoint(this.scope.id,keyOf(source))?.nativeBoundaries !== signature) {
+          this.enqueue(source,true)
+        }
+        continue
+      }
       const key = 'orca-native:' + hint.hostSessionId + ':' + hint.nativeId
       const cp = this.index.checkpoint(this.scope.id,key)
-      if (cp?.sequence === hint.sequence && cp.generation === String(hint.epoch)) continue
+      if (cp?.sequence === hint.sequence && cp.generation === String(hint.epoch) && cp.nativeBoundaries === signature) continue
       const after = cp?.generation === String(hint.epoch) ? cp.offset : 0
-      const rows = this.native.turns(hint,after)
+      const rows = source ? [] : this.native.turns(hint,after)
       if (!rows.length && !hint.events?.length && !cp) continue
       const events = rows.map(t => ({type:'turn', id:t.id,turnId:t.id,at:t.at})).concat(hint.events ?? [])
       events.sort((a,b) => time(a.at) - time(b.at))
       this.index.ingest(hint,events,{key,path:key,generation:String(hint.epoch),offset:rows.at(-1)?.ordinal ?? after,
-        line:0,sequence:rows.length === 128 ? -1 : hint.sequence},cp)
+        line:0,nativeBoundaries:signature,sequence:rows.length === 128 ? -1 : hint.sequence},cp)
       if (rows.length === 128) this.discoverSoon()
     }
   }
@@ -332,7 +350,7 @@ export class Collector {
       const next = {...result.checkpoint,key,path:s.path,source:descriptor(s)}
       const events = [...result.events]
       const completed = hint?.events ?? []
-      const signature = completed.map(e => [e.id,e.nextNativeId]).flat().join('|')
+      const signature = boundarySignature(completed)
       if (!result.more) next.nativeBoundaries = signature
       const needsBoundaries = result.more || next.generation !== cp?.generation || signature !== cp?.nativeBoundaries
       const last = events.reduce((max,e) => Math.max(max,time(e.at) || 0),0)

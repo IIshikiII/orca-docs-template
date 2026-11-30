@@ -4,6 +4,7 @@ import { join, resolve, dirname, basename, isAbsolute, relative, sep } from 'nod
 import { hooks } from './providers/hooks.mjs';
 import { jsonReader, peek, readJsonBody } from './providers/jsonl.mjs';
 import { codexRows, sqlSessions, readSqlBatch, readSqlBody } from './providers/sql.mjs';
+import { launchIdentity, nativeKey, providerFamily } from './provider-identity.mjs';
 import { discoverKimi } from './kimi.mjs';
 
 const canonical = async path => {
@@ -23,15 +24,14 @@ const detail = {
   copilot: ['Счётчики при наличии идентификатора вызова','events.jsonl','Сообщения о завершении уплотнения','По данным Orca','Детализация зависит от версии формата событий.'],
   opencode:['Счётчики сообщений модели','SQLite OpenCode','По данным Orca','Родительская сессия','Декодер покрывает текст, инструменты и известные поля счётчиков.'],
   kilo:['Счётчики сообщений модели','SQLite Kilo','По данным Orca','Родительская сессия','Декодер покрывает текст, инструменты и известные поля счётчиков.'],
-  kimi:['Счётчики завершённых шагов','wire.jsonl Kimi Code','По данным Orca','Журналы отдельных агентов','Файл инструмента известен при наличии структурированного пути.'],
+  kimi:['Счётчики завершённых шагов','wire.jsonl Kimi Code','Ручное и автоматическое сжатие, очистки по данным Orca','Журналы отдельных агентов','Файл инструмента известен при наличии структурированного пути.'],
 };
-const aliases = {'claude-code':'claude','claude-agent-teams':'claude','oh-my-pi':'omp','kilocode':'kilo','github-copilot':'copilot','opencode2':'opencode'};
 export function capabilities(provider) {
-  const values=detail[aliases[provider] || provider];
+  const values=detail[providerFamily(provider)];
   const fallback=['Итог сессии, если доступен','Метаданные Orca','По данным Orca','По данным Orca','Отдельный декодер журнала этого агента не реализован.'];
   const [usage,journal,boundaries,parent,gaps]=values || fallback;
   return {discovery:'Orca и локальные источники',identity:'ID сессии или точный рабочий каталог',usage,journal,boundaries,parent,
-    hooks:(aliases[provider] || provider)==='claude'?'SessionStart /clear по выбору пользователя':'Только события инструментов Orca при наличии',gaps};
+    hooks:providerFamily(provider)==='claude'?'SessionStart /clear по выбору пользователя':'Только события инструментов Orca при наличии',gaps};
 }
 
 export function createProviders({home=homedir(),env=process.env,dataDir=join(home,'.local','share','orca-context-report')}={}) {
@@ -61,7 +61,7 @@ export function createProviders({home=homedir(),env=process.env,dataDir=join(hom
     }
     return cached.id;
   }
-  const roots=(provider,base,sessions)=>[...new Set([base,...sessions.filter(s=>(aliases[s.provider]||s.provider)===provider && s.accountHome && isAbsolute(s.accountHome)).map(s=>s.accountHome)])];
+  const roots=(provider,base,sessions)=>[...new Set([base,...sessions.filter(s=>providerFamily(s.provider)===provider && s.accountHome && isAbsolute(s.accountHome)).map(s=>s.accountHome)])];
   const projectDirs = (workspaces,homePath) => workspaces.map(w=>w.path && join(homePath,'projects',w.path.replace(/[^a-zA-Z0-9-]/g,'-'))).filter(Boolean);
   const piCandidates = (provider,cwd) => {
     if (!cwd) return [];
@@ -80,22 +80,25 @@ export function createProviders({home=homedir(),env=process.env,dataDir=join(hom
       if (cwd && w.id) { const list=cwdIds.get(cwd) || []; list.push(w.id);cwdIds.set(cwd,list); }
     }
     for (const s of sessions) {
-      if (validId(s.nativeId || s.id) && workspaces.some(w=>w.id===s.workspaceId))
-        scopedSessions.set((aliases[s.provider] || s.provider)+':'+(s.nativeId || s.id),s.workspaceId);
+      const id=s.nativeId || s.id;
+      if (!validId(id) || !workspaces.some(w=>w.id===s.workspaceId)) continue;
+      const key=nativeKey(s.provider,id);
+      if (!scopedSessions.has(key)) scopedSessions.set(key,new Map());
+      const owners=scopedSessions.get(key);
+      owners.set(s.workspaceId,launchIdentity(owners.get(s.workspaceId),s));
     }
     async function bind(provider,path,id,cwd,opts={}) {
       if (!validId(id) || signal?.aborted) return null;
       const canon=await canonical(cwd), owners=canon && cwdIds.get(canon);
-      const explicit=scopedSessions.get(provider+':'+id);
-      if (!explicit && owners?.length!==1) return null;
-      if (explicit && owners && !owners.includes(explicit)) return null;
-      const workspaceId=explicit || owners[0];
+      const hints=scopedSessions.get(nativeKey(provider,id));
+      const matching=hints && [...hints.keys()].filter(w=>!owners || owners.includes(w));
+      if (hints && matching.length!==1 || !hints && owners?.length!==1) return null;
+      const workspaceId=matching?.[0] || owners[0];
+      const identity=hints?.get(workspaceId);
       const key=provider+'|'+id+'|'+path;
       if (accepted.has(key)) return null;
       accepted.add(key);
-      // Use the provider name Orca assigned to this exact session.
-      const native=sessions.find(s=>(s.nativeId||s.id)===id && (aliases[s.provider]||s.provider)===provider);
-      return {key,path,nativeId:id,provider:native?.provider || provider,workspaceId,cwd:canon || workspaces.find(w=>w.id===workspaceId)?.path,...opts};
+      return {key,path,nativeId:id,provider:identity?.provider || provider,workspaceId,cwd:canon || workspaces.find(w=>w.id===workspaceId)?.path,...opts};
     }
     async function* file(path,provider,opts={}) {
       if (signal?.aborted) return;
@@ -203,7 +206,7 @@ export function createProviders({home=homedir(),env=process.env,dataDir=join(hom
   }
   return {discover,watchPaths,capabilities,hookState:integration.hookState,setHook:integration.setHook,setActiveWorkspaces:integration.setActiveWorkspaces,
     readBatch(source,checkpoint,options) {
-      const provider=aliases[source.provider] || source.provider;
+      const provider=providerFamily(source.provider);
       return source.format==='sqlite'?readSqlBatch(source,checkpoint,options):readJsonBatch({...source,provider},checkpoint,options);
     },
     readBody(loc,page) {return loc?.format==='sql'?readSqlBody(loc,page):readJsonBody(loc,page);},
