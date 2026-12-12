@@ -127,6 +127,12 @@ class Retrieval(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "изменились"):
             verify(pool.used)
 
+    def test_directory_links_are_evidence_without_reading_directory_contents(self):
+        Path("apps/art/drawing/alias").symlink_to("../tests", target_is_directory=True)
+        links = Catalog().links(self.page, "[Suite](../tests/) [Alias](alias/) [Absent](unknown/)")
+        self.assertEqual([item["exists"] for item in links], [True, False, False])
+        self.assertFalse(any("summary" in item for item in links))
+
     def test_self_review_filters_keys_without_hiding_the_filter(self):
         self.write("tools/docs/evidence.py", (ROOT / "template/tools/docs/evidence.py").read_text())
         self.write("tools/docs/keys.py", "-----BEGIN OPENSSH PRIVATE KEY-----\n")
