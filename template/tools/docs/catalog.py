@@ -54,7 +54,9 @@ def link_paths(doc, text, limit=None):
 
 def link_exists(path):
     # A review produces the index even when its creation is only part of a preview patch.
-    return path == INDEX or regular(path)
+    target = Path(path)
+    directory = not target.is_absolute() and target.resolve() == Path.cwd() / target and target.is_dir()
+    return path == INDEX or directory or regular(path)
 
 
 class Catalog:
