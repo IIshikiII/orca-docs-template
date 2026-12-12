@@ -109,13 +109,19 @@ export function createProviders({home=homedir(),env=process.env,dataDir=join(hom
       const s=await bind(provider,path,nativeId,h.cwd,opts);
       if (s) yield s;
     }
+    // A launch can disambiguate an archived rollout even when no paths change.
+    const codexSessions=sessions.filter(s=>s.provider==='codex');
+    const scopeKey=JSON.stringify([
+      [...cwdIds].map(([cwd,ids])=>[cwd,ids.slice().sort()]).sort(),
+      codexSessions.map(s=>[s.nativeId || s.id,s.workspaceId]).sort(),
+    ]);
     for (const root of roots('codex',codexHome,sessions)) {
       if (signal?.aborted) return;
       const sessionRoot=join(root,'sessions'), archive=join(root,'archived_sessions');
       const indexes=(await directories(root)).filter(d=>d.isFile() && /^state_\d+\.sqlite$/.test(d.name)).sort((a,b)=>b.name.localeCompare(a.name,undefined,{numeric:true}));
       const actualPaths=new Set();
       if (indexes.length) {
-        for (const r of codexRows(join(root,indexes[0].name),cwdIds.keys(),sessions.filter(s=>s.provider==='codex').map(s=>s.nativeId || s.id))) {
+        for (const r of codexRows(join(root,indexes[0].name),cwdIds.keys(),codexSessions.map(s=>s.nativeId || s.id))) {
           if (signal?.aborted) return;
           if (typeof r.rollout_path!=='string' || (!inside(sessionRoot,r.rollout_path) && !inside(archive,r.rollout_path))) continue;
           const s=await bind('codex',r.rollout_path,r.id,r.cwd);
@@ -123,8 +129,8 @@ export function createProviders({home=homedir(),env=process.env,dataDir=join(hom
           if (s) yield s;
         }
       }
-      const scopeKey = JSON.stringify([root, ...[...cwdIds.keys()].sort()]);
-      const now=Date.now(), cold=!coldScan.has(scopeKey) || now-coldScan.get(scopeKey)>300_000;
+      const last=coldScan.get(root);
+      const cold=last?.scopeKey!==scopeKey || Date.now()-last.at>300_000;
       const date=new Date(), today=join(sessionRoot,String(date.getFullYear()),String(date.getMonth()+1).padStart(2,'0'),String(date.getDate()).padStart(2,'0'));
       const folders=[today];
       if (cold) {
@@ -144,7 +150,7 @@ export function createProviders({home=homedir(),env=process.env,dataDir=join(hom
           if (f.isFile() && /^rollout-.*\.jsonl$/.test(f.name) && !actualPaths.has(path)) yield* file(path,'codex');
         }
       }
-      if (cold) maxCache(coldScan,scopeKey,Date.now(),64);
+      if (cold) maxCache(coldScan,root,{scopeKey,at:Date.now()},64);
     }
     for (const root of roots('claude',claudeHome,sessions)) {
       for (const folder of projectDirs(workspaces,root)) {

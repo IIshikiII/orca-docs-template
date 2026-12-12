@@ -119,6 +119,24 @@ test('discovery binds exact working directories, genuine launches and changed pr
   assert.equal((await Array.fromAsync(p.discover(ambiguous)))[0].workspaceId,'alias');
 });
 
+test('archived Codex rollouts follow changes in workspace ownership without waiting for a rescan',async t=>{
+  const {home,dir,cwd,make,p,opts}=await fixture(t);
+  await make('demo',cwd,[]);
+  const archive=join(home,'.codex','archived_sessions');
+  await mkdir(archive);
+  await rename(join(dir,'rollout-demo.jsonl'),join(archive,'rollout-demo.jsonl'));
+  const owners=async ()=> (await Array.fromAsync(p.discover(opts))).map(s=>s.workspaceId);
+  assert.deepEqual(await owners(),['workspace']);
+  opts.workspaces.push({id:'alias',path:cwd});
+  assert.deepEqual(await owners(),[]);
+  opts.sessions.push({nativeId:'demo',provider:'codex',workspaceId:'alias'});
+  assert.deepEqual(await owners(),['alias']);
+  opts.sessions.push({nativeId:'demo',provider:'codex',workspaceId:'workspace'});
+  assert.deepEqual(await owners(),[]);
+  opts.sessions.pop();
+  assert.deepEqual(await owners(),['alias']);
+});
+
 test('Codex freezes input before its answer and reconciles per-response / legacy counters',async t=>{
   const {cwd,make,p,opts}=await fixture(t);
   const count=u(1000,100,200);
