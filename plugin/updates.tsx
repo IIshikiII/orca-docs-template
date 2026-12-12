@@ -7,7 +7,7 @@ type Source = {path: string; head: string; branch: string}
 type Project = Source & {name: string; status: 'update' | 'current' | 'blocked' | 'stamp'; files: string[]; reason: string}
 type Catalog = {source: Source; sources: Source[]; projects: Project[]}
 type ProjectProgress = {path: string; name: string; branch: string; commit: string; reason: string
-  stage?: string; stepsTotal?: number; stepsDone?: number
+  model?: string; stage?: string; stepsTotal?: number; stepsDone?: number
   status: 'pending' | 'prepared' | 'updated' | 'current' | 'failed' | 'skipped'}
 type Report = {state: 'starting' | 'running' | 'done' | 'failed'; message: string; projects: ProjectProgress[]}
 declare module 'orca' {
@@ -188,6 +188,7 @@ export default function Updates() {
           <Text size="xs" muted>{(p.branch ? p.branch + ' · ' : '') + p.path}</Text>
           <Text size="sm">{(run.state === 'running' && p.stage || statusLabel[p.status]) +
             (p.commit ? ' · ' + p.commit.slice(0, 8) : '')}</Text>
+          {p.model ? <Text size="xs">{p.model} · high</Text> : null}
           {p.reason ? <Text size="xs">{p.reason}</Text> : null}
       </Stack>) : null}
       {run.message ? <Text size="xs">{run.message}</Text> : null}

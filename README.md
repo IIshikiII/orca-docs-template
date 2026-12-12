@@ -28,7 +28,7 @@ Suppose you change token expiry in an authentication service. The harness select
 | `git apply --check /tmp/docs-review.patch` | Check that a saved patch applies. After reading it, apply it with `git apply /tmp/docs-review.patch`. |
 | `bin/docs review` | Run the review and write verified edits to the working tree. |
 
-Use `--all` for a full review or `--base <ref>` to choose the baseline. Configure module boundaries, cross-module guides, and reviewer grades in the [example configuration](template/docs-map.yaml). See the [review guide](template/docs/maintenance/documentation.md) for selection rules, context limits, and unchecked pages.
+The reviewer can request additional read-only searches and line ranges. Add `--retry-with-astra` to retry unresolved reviews from other models using the latest suitable Astra at high effort. Use `--all` for a full review or `--base <ref>` to choose the baseline. Configure module boundaries, cross-module guides, and reviewer grades in the [example configuration](template/docs-map.yaml). See the [review guide](template/docs/maintenance/documentation.md) for selection rules, context limits, and unchecked pages.
 
 ## Optional Orca panel and chat shortcuts
 

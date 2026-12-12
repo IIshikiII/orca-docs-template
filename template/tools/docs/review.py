@@ -6,7 +6,9 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
+from astra import resolve
 from catalog import Catalog, INDEX, base_ref, changes, contents, git
+from evidence import verify
 from reviewer import checked_mode, replace, review
 
 
@@ -48,9 +50,9 @@ def execute(args, save):
         if old != expected:
             sys.exit("Обнови реестр командой docs index")
         return 0
-    if old != expected and not getattr(args, "plan", False):
-        save(INDEX, old, expected)
     if args.command == "index":
+        if old != expected:
+            save(INDEX, old, expected)
         return 0
 
     log = sys.stderr if args.dry_run else sys.stdout
@@ -60,22 +62,64 @@ def execute(args, save):
         print(f"Изменения относительно {base}", file=log, flush=True)
         ancestor, changed = changes(base)
     selected = catalog.select(changed, args.all)
+    reviewers = catalog.config["reviewers"]
+    automatic = {catalog.grade(d) for d in selected if not reviewers[catalog.grade(d)].get("model")}
+    fallback = None
+    if args.retry_with_astra and selected:
+        print("Повтор при нехватке данных или тайм-ауте: Astra (high)", file=log, flush=True)
+    if (automatic or args.retry_with_astra and selected) and not args.plan:
+        efforts = {reviewers[g]["effort"] for g in automatic}
+        if args.retry_with_astra:
+            efforts.add("high")
+        model = resolve(efforts)
+        if args.retry_with_astra:
+            fallback = dict(model=model, effort="high")
+            print(f"Модель повтора: {model}", file=log, flush=True)
+        for grade in automatic:
+            reviewers[grade]["model"] = model
     for doc in selected:
         grade = catalog.grade(doc)
-        print(f"{grade:9} {catalog.config['reviewers'][grade]['model']:16} {doc}", file=log, flush=True)
+        print(f"{grade:9} {reviewers[grade].get('model', 'Astra (auto)'):16} {doc}", file=log, flush=True)
     print(f"Выбрано документов: {len(selected)}", file=log, flush=True)
     if args.plan:
         return 0
+    if old != expected:
+        save(INDEX, old, expected)
     incomplete = False
     labels = {"current": "Актуален", "fixed": "Предложена правка" if args.dry_run else "Правка применена",
               "unknown": "Не проверен"}
+    # Every reviewer sees the same on-disk pages, including guides cited by other reviews.
+    proposed = {}
+
+    def collect(path, before, after, evidence):
+        proposed[path] = (before, after, evidence)
+
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        jobs = {pool.submit(review, catalog, doc, paths, ancestor, args.task, save): doc
+        jobs = {pool.submit(review, catalog, doc, paths, ancestor, args.task, collect, fallback): doc
                 for doc, paths in selected.items()}
         for future in as_completed(jobs):
             status, reason = future.result()
+            if status == "fixed":
+                proposed[jobs[future]] += (reason,)
+                continue
             incomplete |= status == "unknown"
             print(f"{labels[status]} · {jobs[future]} · {reason}", file=log, flush=True)
+    # Recheck all inputs before the first write can change another review's evidence.
+    ready = {}
+    for doc, (before, after, evidence, reason) in proposed.items():
+        try:
+            verify(evidence)
+            ready[doc] = (before, after, reason)
+        except (ValueError, OSError) as exc:
+            incomplete = True
+            print(f"{labels['unknown']} · {doc} · {exc}", file=log, flush=True)
+    for doc, (before, after, reason) in ready.items():
+        status = "fixed"
+        try:
+            save(doc, before, after)
+        except (ValueError, OSError) as exc:
+            status, reason, incomplete = "unknown", str(exc), True
+        print(f"{labels[status]} · {doc} · {reason}", file=log, flush=True)
     return int(incomplete)
 
 
@@ -91,6 +135,8 @@ def main():
     preview.add_argument("--plan", action="store_true", help="показать отбор и модели без вызовов и записи")
     preview.add_argument("--dry-run", action="store_true", help="провести ревью и вывести патч для git apply")
     run.add_argument("--jobs", type=int, default=3, help="параллельные ревьюеры (по умолчанию 3)")
+    run.add_argument("--retry-with-astra", action="store_true",
+                     help="повторно проверить неподтверждённые страницы через Astra с высоким усилием")
     run.add_argument("--task", default="", help="краткая цель изменения")
     args = parser.parse_args()
     if getattr(args, "jobs", 1) < 1:

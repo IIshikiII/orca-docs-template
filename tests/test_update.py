@@ -54,10 +54,56 @@ class Update(unittest.TestCase):
         argv = ["orca-update", *map(str, args)]
         if report is not None:
             argv += ["--report", str(report)]
-        with patch.dict(MAIN.__globals__, SOURCE=self.source, ask=reviewer or decide, validate=validate), \
+        with patch.dict(MAIN.__globals__, SOURCE=self.source, resolve=lambda _: "gpt-6.10-astra",
+                        ask=lambda f, p, model: (reviewer or decide)(f, p), validate=validate), \
                 patch.object(sys, "argv", argv), redirect_stdout(StringIO()) as output:
             MAIN()
             return output.getvalue()
+
+    def test_resolve_once_after_preflight_and_fail_without_stamping(self):
+        first, second = self.projects
+        report = self.root / "resolution"
+        heads = [git(repo, "rev-parse", "HEAD") for repo in self.projects]
+        def resolve(efforts):
+            self.assertEqual(efforts, {"high"})
+            calls.append("discovery")
+            raise ValueError("No verified Astra")
+        calls = []
+        with patch.dict(MAIN.__globals__, SOURCE=self.source, resolve=resolve):
+            for flag in ("--plan", "--inspect"):
+                with patch.object(sys, "argv", ["orca-update", flag, str(first)]), redirect_stdout(StringIO()):
+                    MAIN()
+            self.assertEqual(calls, [])
+            with patch.object(sys, "argv", ["orca-update", "--report", str(report), str(first), str(second)]), \
+                    redirect_stdout(StringIO()), self.assertRaisesRegex(ValueError, "No verified Astra"):
+                MAIN()
+        self.assertEqual(calls, ["discovery"])
+        self.assertEqual([git(repo, "rev-parse", "HEAD") for repo in self.projects], heads)
+        self.assertIn("No verified Astra", json.loads(report.read_text())["message"])
+
+    def test_role_migration_preserves_override_and_comments(self):
+        for side in ("before", "project", "after"):
+            (self.root / side).mkdir()
+        old = "reviewers:\n  critical: {model: inherited, effort: high}\n"
+        (self.root / "before/docs-map.yaml").write_text(old)
+        (self.root / "after/docs-map.yaml").write_text(old.replace("model: inherited", "family: astra"))
+        for pinned in (False, True):
+            config = old.replace("high", "xhigh") + "# custom\ngrade_rules: {'docs/**': critical}\n"
+            if pinned:
+                config = config.replace("inherited", "custom")
+            (self.root / "project/docs-map.yaml").write_text(config)
+            choice = dict(path="docs-map.yaml", action="upstream")
+            MODULE["preserve"](self.root, [choice])
+            MODULE["apply_choices"](self.root / "project", self.root / "after", [choice])
+            self.assertEqual((self.root / "project/docs-map.yaml").read_text(),
+                             config.replace("model: inherited", "family: astra"))
+
+    def test_conflicting_project_policy_cannot_be_discarded(self):
+        for side, body in [("before", "before"), ("project", "keep local"), ("after", "after")]:
+            (self.root / side).mkdir()
+            (self.root / side / "AGENTS.md").write_text(body)
+        with self.assertRaisesRegex(ValueError, "локальные"):
+            MODULE["preserve"](self.root, [dict(path="AGENTS.md", action="adapt", content="after")])
 
     def test_inspect_and_pin(self):
         first, second = self.projects
@@ -203,6 +249,7 @@ class Update(unittest.TestCase):
         self.invoke(*self.projects, report=report, reviewer=decide)
         data = json.loads(report.read_text())
         self.assertEqual(data["state"], "done")
+        self.assertEqual({r["model"] for r in data["projects"]}, {"gpt-6.10-astra"})
         self.assertTrue(all(row["stepsDone"] == row["stepsTotal"] == 4 for row in data["projects"]))
         self.assertEqual([row["status"] for row in data["projects"]], ["updated", "updated"])
         self.assertEqual([row["name"] for row in data["projects"]], ["shop", "inventory"])
@@ -265,7 +312,8 @@ class Validation(unittest.TestCase):
         commands = [command for command, _ in calls]
         self.assertEqual([c[c.index("bin/docs"):] for c in commands],
                          [["bin/docs", "index"], ["bin/docs", "index", "--check"],
-                          ["bin/docs", "review", "--plan", "--all"]])
+                          ["bin/docs", "review", "--plan", "--all"],
+                          ["bin/docs", "review", "--plan", "--base", "HEAD"]])
         self.assertTrue(all("--unshare-all" in c for c in commands))
         self.assertTrue(all("docs-review.lock" in " ".join(c) for c in commands))
 

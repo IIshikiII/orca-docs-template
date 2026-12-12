@@ -16,14 +16,27 @@ class Harness(unittest.TestCase):
         self.root = Path(temp.name) / "repo"
         shutil.copytree(TEMPLATE, self.root)
         self.log = Path(temp.name) / "calls"
-        self.env = dict(os.environ, PATH=f"{temp.name}:{os.environ['PATH']}", CALLS=str(self.log))
+        self.env = dict(os.environ, PATH=f"{temp.name}:{os.environ['PATH']}", CALLS=str(self.log), CODEX_HOME=temp.name)
         codex = Path(temp.name) / "codex"
         codex.write_text("""#!/usr/bin/env python3
 import json, os, pathlib, sys
+from datetime import datetime, timezone
+if sys.argv[1:3] == ["debug", "models"]:
+    with open(os.environ["CALLS"]+".discover", "a") as calls:
+        print("catalog", file=calls)
+    models = [dict(slug="gpt-6.10-astra", visibility="list", supported_in_api=True,
+                   supported_reasoning_levels=[dict(effort="high")])]
+    cache = dict(models=models, fetched_at=datetime.now(timezone.utc).isoformat())
+    (pathlib.Path(os.environ['CODEX_HOME']) / 'models_cache.json').write_text(json.dumps(cache))
+    print(json.dumps(cache))
+    sys.exit()
+print("model:", sys.argv[sys.argv.index("--model")+1], file=sys.stderr)
 p = json.loads(sys.stdin.read().splitlines()[-1])
 with open(os.environ['CALLS'], 'a') as calls:
     calls.write(p['path'] + '\\n')
-if p.get('audit'):
+if p.get('proposed'):
+    answer = dict(status='verified', reason='Confirmed')
+elif p.get('audit'):
     if 'LinkToMissing' in p['document']:
         page = p['document'].replace('STALE LinkToMissing', 'Fixed') + '\\n[gone](missing.md)\\n'
         answer = dict(status='fixed', document=page, reason='Matched the source')
@@ -35,6 +48,8 @@ elif 'STALE' in p['document']:
     answer = dict(status='outdated', reason='Wrong topic')
 else:
     answer = dict(status='current', reason='Matches source')
+if answer["status"] == "fixed":
+    answer["changes"] = [dict(old=p["document"], new=answer.pop("document"))]
 pathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_text(json.dumps(answer))
 """)
         codex.chmod(0o755)
@@ -63,6 +78,20 @@ pathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_text(json.dumps(answer))
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(value)
 
+    def test_one_catalog_per_run_and_explicit_override(self):
+        discovery = Path(str(self.log) + ".discover")
+        plan = self.cmd("bin/docs", "review", "--plan", "--all").stdout
+        self.assertIn("Astra (auto)", plan)
+        self.assertFalse(discovery.exists())
+        report = self.cmd("bin/docs", "review", "--all", "--dry-run").stderr
+        self.assertGreaterEqual(report.count("gpt-6.10-astra"), 2)
+        self.assertEqual(discovery.read_text().splitlines(), ["catalog"])
+        config = self.root / "docs-map.yaml"
+        config.write_text(config.read_text().replace("family: astra", "model: custom-reviewer"))
+        report = self.cmd("bin/docs", "review", "--all", "--dry-run").stderr
+        self.assertIn("custom-reviewer", report)
+        self.assertEqual(discovery.read_text().splitlines(), ["catalog"])
+
     def test_move_uses_both_modules_and_external_link(self):
         self.cmd("git", "mv", "services/auth/src/token.py", "services/pay/token.py")
         self.cmd("git", "commit", "-qm", "move")
@@ -73,11 +102,11 @@ pathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_text(json.dumps(answer))
         self.assertIn("Выбрано документов: 3", plan)
         self.assertFalse(self.log.exists())
 
-    def test_one_or_two_calls_and_index(self):
+    def test_audit_edit_confirmation_and_index(self):
         self.write("services/auth/README.md", "STALE")
         self.write("services/auth/src/token.py", "TTL = 2\n")
         self.cmd("bin/docs", "review")
-        self.assertEqual(self.log.read_text().splitlines().count("services/auth/README.md"), 2)
+        self.assertEqual(self.log.read_text().splitlines().count("services/auth/README.md"), 3)
         self.assertEqual(self.log.read_text().splitlines().count("docs/login.md"), 1)
         self.assertEqual((self.root / "services/auth/src/token.py").read_text(), "TTL = 2\n")
         self.assertEqual((self.root / "services/auth/README.md").read_text(), "# Fixed\n")

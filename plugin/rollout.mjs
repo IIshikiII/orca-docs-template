@@ -12,7 +12,9 @@ const reports = join(homedir(), '.cache', 'orca-docs', 'updates')
 
 async function run(file, args) {
   try {
-    const {stdout} = await exec(file, args, {timeout: 60000, maxBuffer: 8 * 1024 * 1024})
+    const env = {...process.env}
+    delete env.ELECTRON_RUN_AS_NODE
+    const {stdout} = await exec(file, args, {env, timeout: 60000, maxBuffer: 8 * 1024 * 1024})
     return stdout
   } catch (error) {
     throw new Error((error.stderr || error.stdout || error.message).trim())
