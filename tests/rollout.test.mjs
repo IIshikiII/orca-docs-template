@@ -19,7 +19,7 @@ test('rollout.list resolves the installed launcher and inspects a registered pro
   const bin = join(fixture, '.local/bin')
   mkdirSync(bin, {recursive: true})
   symlinkSync(join(root, 'orca-new'), join(bin, 'orca-new'))
-  writeFileSync(join(bin, 'orca-ide'), '#!/bin/sh\ncat "$0.json"\n', {mode: 0o755})
+  writeFileSync(join(bin, 'orca-ide'), '#!/bin/sh\ntest -z "${ELECTRON_RUN_AS_NODE+x}" || exit 1\ncat "$0.json"\n', {mode: 0o755})
 
   const project = join(fixture, 'project')
   execFileSync('git', ['init', '-qb', 'main', project])
@@ -38,7 +38,7 @@ test('rollout.list resolves the installed launcher and inspects a registered pro
   `
   const url = new URL('../plugin/rollout.mjs', import.meta.url)
   const result = JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-e', handler, url.href],
-    {env: {...process.env, HOME: fixture}}))
+    {env: {...process.env, HOME: fixture, ELECTRON_RUN_AS_NODE: "1"}}))
   assert.equal(result.source.path, root)
   assert.equal(result.projects.length, 1)
   assert.deepEqual(result.projects[0], {path: project, name: 'Fixture', branch: 'main', status: 'current',

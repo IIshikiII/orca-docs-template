@@ -10,7 +10,7 @@ _docs_complete() {
             --base|--jobs|--task) return 0 ;;
         esac
         case ${COMP_WORDS[1]} in
-            review) choices=(--all --plan --dry-run --base --jobs --task --help) ;;
+            review) choices=(--all --plan --dry-run --retry-with-astra --base --jobs --task --help) ;;
             index)  choices=(--check --help) ;;
             *) return 0 ;;
         esac

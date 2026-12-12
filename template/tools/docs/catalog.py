@@ -74,7 +74,7 @@ class Catalog:
         for grade in [self.config["default_grade"], *self.config.get("grade_rules", {}).values(),
                       *(meta["grade"] for meta in self.documents.values() if "grade" in meta)]:
             reviewer = self.config["reviewers"][grade]
-            if not reviewer["model"] or not reviewer["effort"]:
+            if not (reviewer.get("model") or reviewer.get("family") == "astra") or not reviewer["effort"]:
                 raise ValueError(f"Не задан исполнитель для {grade}")
 
     @lru_cache(maxsize=None)

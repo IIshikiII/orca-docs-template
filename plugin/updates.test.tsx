@@ -41,7 +41,7 @@ test('shows the failed project and why the other project was skipped', async () 
         firstPoll = false
         startedStage()
         return {state: 'running', message: '', projects: projects.map((p, i) => ({
-          ...p, status: 'pending', stage: i === 0 ? 'Astra подбирает изменения' : '',
+          ...p, model: 'gpt-6.10-astra', status: 'pending', stage: i === 0 ? 'Astra подбирает изменения' : '',
           stepsDone: i === 0 ? 1 : 0, stepsTotal: 4, commit: ''
         }))}
       }
@@ -59,6 +59,7 @@ test('shows the failed project and why the other project was skipped', async () 
   await view.settled()
   assert.ok(view.find({role: 'progressbar', label: 'Завершено этапов: 1 из 8'}))
   assert.ok(view.find({text: 'Astra подбирает изменения'}))
+  assert.ok(view.find({text: 'gpt-6.10-astra · high'}))
   await reportRead
   await view.settled()
   for (const text of ['Ошибка', 'Пропущены изменения шаблона: AGENTS.md', 'Пропущен',

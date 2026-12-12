@@ -2,7 +2,7 @@ default_grade: normal
 reviewers:
   normal:   {model: gpt-6-luna, effort: low}
   high:     {model: gpt-6.2-sol, effort: medium}
-  critical: {model: gpt-6.2-astra, effort: high}
+  critical: {family: astra, effort: high}
 
 module_roots: ["services/*", "packages/*", "apps/*", "modules/*", "libs/*"]
 # The last matching rule wins. An exact entry in documents overrides the rule.
